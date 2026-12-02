@@ -1,0 +1,16 @@
+# package.json 的 dsh.bundle.patch 指向本文件，装成 bundle 后由宿主合并进 profile。
+#
+# 生效顺序：bundles -> profile cordis.patch.yml -> $DSH_HOME/cordis.patch.yml -> --patch
+# 按 id 覆盖，整行 config 替换（不是深合并），覆盖时必须重述全部键。
+
+- insert:
+    - id: issue-watch
+      # 已装进 profile 时用包名；本地开发用绝对路径指向源码
+      name: 'dsh-issue-watch'
+      config:
+        repos:
+          - 'owner/repo'
+        # 必须是一个已 clone 到本地的仓库路径
+        workspacePath: '/absolute/path/to/your/local/repo'
+        intervalSeconds: 60
+        maxConcurrent: 2

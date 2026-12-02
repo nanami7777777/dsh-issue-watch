@@ -1,0 +1,44 @@
+{
+  "name": "dsh-issue-watch",
+  "version": "0.1.0",
+  "description": "Watch GitHub repositories for new issues and start one DeepSeek Harness session per issue.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./poll": "./poll.js"
+  },
+  "files": [
+    "index.js",
+    "poll.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "dsh",
+    "cordis",
+    "github",
+    "issues",
+    "watch",
+    "plugin"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nanami7777777/dsh-issue-watch.git"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
