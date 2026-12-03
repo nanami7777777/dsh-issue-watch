@@ -81,6 +81,12 @@ export function mergeSeen(fresh, previous, limit = 300) {
   return [...new Set([...fresh, ...previous])].slice(0, limit);
 }
 
+function fill(template, values) {
+  return template.replace(/\{\{(\w+)\}\}/g, (match, key) =>
+    Object.hasOwn(values, key) ? values[key] : match,
+  );
+}
+
 /**
  * Render the task handed to the agent.
  *
@@ -93,15 +99,130 @@ export function mergeSeen(fresh, previous, limit = 300) {
  * @param {object} issue
  */
 export function renderPrompt(template, repo, issue) {
-  const values = {
+  return fill(template, {
     repo,
     number: String(issue.number),
     title: issue.title ?? '',
     url: issue.html_url ?? '',
     author: issue.user?.login ?? 'unknown',
     body: (issue.body ?? '').trim() || '(empty)',
+  });
+}
+
+/** @param {string} template @param {string} repo @param {object} comment */
+export function renderCommentPrompt(template, repo, comment) {
+  return fill(template, {
+    repo,
+    number: String(comment.issueNumber ?? ''),
+    title: comment.issueTitle ?? '',
+    url: comment.html_url ?? '',
+    author: comment.user?.login ?? 'unknown',
+    body: (comment.body ?? '').trim() || '(empty)',
+  });
+}
+
+/** @param {string} template @param {object} notification */
+export function renderMentionPrompt(template, notification) {
+  return fill(template, {
+    repo: notification.repository?.full_name ?? '',
+    title: notification.subject?.title ?? '',
+    url: notification.subject?.url ?? '',
+    author: notification.subject?.latest_comment_url ?? '',
+    body: (notification.subject?.title ?? '').trim() || '(empty)',
+  });
+}
+
+/** Shared conditional GET. Returns parsed JSON plus the ETag to carry forward. */
+async function conditionalGet(url, { etag, token, fetchImpl = fetch, signal }) {
+  const headers = {
+    accept: 'application/vnd.github+json',
+    'user-agent': 'dsh-issue-watch',
+    'x-github-api-version': '2022-11-28',
   };
-  return template.replace(/\{\{(\w+)\}\}/g, (match, key) =>
-    Object.hasOwn(values, key) ? values[key] : match,
-  );
+  if (token) headers.authorization = `Bearer ${token}`;
+  if (etag) headers['if-none-match'] = etag;
+
+  const response = await fetchImpl(url, { headers, signal });
+
+  if (response.status === 304) return { status: 304, notModified: true, body: [], etag };
+  if (!response.ok) {
+    const text = await response.text().catch(() => '');
+    throw Object.assign(new Error(`GitHub responded ${response.status} ${response.statusText} ${text.slice(0, 200)}`.trim()), {
+      status: response.status,
+      rateLimitReset: response.headers.get('x-ratelimit-reset'),
+    });
+  }
+
+  const body = await response.json();
+  return {
+    status: response.status,
+    notModified: false,
+    body: Array.isArray(body) ? body : [],
+    etag: response.headers.get('etag') ?? etag,
+  };
+}
+
+/**
+ * Repository-wide comment feed.
+ *
+ * `/issues/comments` is the only endpoint that returns comments across every
+ * issue at once; per-issue fetching would cost one request per issue. It also
+ * includes PR conversation comments, but not line-level review comments —那些在
+ * `/pulls/comments`, a separate endpoint.
+ *
+ * @param {object} options
+ * @param {string} options.repo
+ * @param {string} [options.etag]
+ * @param {string} [options.token]
+ * @param {typeof fetch} [options.fetchImpl]
+ * @param {AbortSignal} [options.signal]
+ */
+export async function fetchCommentPage({ repo, etag, token, fetchImpl, signal }) {
+  const url = `${API_ROOT}/repos/${repo}/issues/comments?sort=created&direction=desc&per_page=100`;
+  const result = await conditionalGet(url, { etag, token, fetchImpl, signal });
+  return { ...result, issues: undefined, comments: result.body };
+}
+
+/**
+ * Drop comments already handled, newest first.
+ * @param {object[]} raw
+ * @param {Iterable<number>} seen comment ids
+ */
+export function selectNewComments(raw, seen) {
+  const handled = new Set(seen);
+  return raw.filter((row) => !handled.has(row.id));
+}
+
+/**
+ * Your notification inbox, filtered to real mentions.
+ *
+ * This is a per-user inbox, not a repo event stream: it can only answer "was I
+ * mentioned", never "was anyone mentioned". One thread yields at most one entry
+ * however many times you were pinged inside it, so the payload is a pointer to
+ * go read further, not the message itself.
+ *
+ * @param {object} options
+ * @param {string} [options.etag]
+ * @param {string} [options.token]
+ * @param {typeof fetch} [options.fetchImpl]
+ * @param {AbortSignal} [options.signal]
+ */
+export async function fetchMentionPage({ etag, token, fetchImpl, signal }) {
+  const url = `${API_ROOT}/notifications?all=true&per_page=50`;
+  const result = await conditionalGet(url, { etag, token, fetchImpl, signal });
+  return { ...result, mentions: result.body };
+}
+
+/**
+ * Keep only reasons that mean someone addressed you.
+ *
+ * A live inbox of 20 entries was 9 `ci_activity`, 6 `author` and 5 `mention`;
+ * forwarding everything would bury the signal.
+ *
+ * @param {object[]} raw
+ * @param {Iterable<string>} seen notification ids
+ */
+export function selectNewMentions(raw, seen) {
+  const handled = new Set(seen);
+  return raw.filter((row) => row.reason === 'mention' && !handled.has(row.id));
 }

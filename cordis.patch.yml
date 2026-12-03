@@ -12,5 +12,10 @@
           - 'owner/repo'
         # 必须是一个已 clone 到本地的仓库路径
         workspacePath: '/absolute/path/to/your/local/repo'
-        intervalSeconds: 60
+        # 新 issue 值得抢速度，5 秒是实际下限（单仓库 720 次/小时）
+        issueIntervalSeconds: 5
+        commentIntervalSeconds: 30
+        mentionIntervalSeconds: 60
+        watchComments: true
+        watchMentions: true
         maxConcurrent: 2

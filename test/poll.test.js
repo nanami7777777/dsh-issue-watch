@@ -1,6 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { fetchIssuePage, mergeSeen, renderPrompt, selectNewIssues } from '../poll.js';
+import {
+  fetchCommentPage,
+  fetchIssuePage,
+  fetchMentionPage,
+  mergeSeen,
+  renderCommentPrompt,
+  renderMentionPrompt,
+  renderPrompt,
+  selectNewComments,
+  selectNewIssues,
+  selectNewMentions,
+} from '../poll.js';
 import { resolveConfig } from '../index.js';
 
 const row = (number, extra = {}) => ({
@@ -81,6 +92,76 @@ test('resolveConfig rejects a malformed repo name', () => {
 
 test('resolveConfig applies defaults', () => {
   const resolved = resolveConfig({ repos: ['o/r'], workspacePath: '/tmp' });
-  assert.equal(resolved.intervalSeconds, 60);
+  assert.equal(resolved.issueIntervalSeconds, 5);
+  assert.equal(resolved.commentIntervalSeconds, 30);
+  assert.equal(resolved.mentionIntervalSeconds, 60);
   assert.equal(resolved.maxConcurrent, 2);
+});
+
+test('resolveConfig refuses an issue interval below the floor', () => {
+  assert.throws(
+    () => resolveConfig({ repos: ['o/r'], workspacePath: '/tmp', issueIntervalSeconds: 1 }),
+    /between 3 and 3600/,
+  );
+});
+
+const comment = (id, extra = {}) => ({
+  id,
+  body: 'hi',
+  html_url: `https://github.com/o/r/issues/1#issuecomment-${id}`,
+  user: { login: 'someone' },
+  ...extra,
+});
+
+const mention = (id, reason = 'mention') => ({
+  id,
+  reason,
+  updated_at: '2026-12-03T00:00:00Z',
+  subject: { title: 'a thread', url: 'https://api.github.com/repos/o/r/issues/1' },
+  repository: { full_name: 'o/r' },
+});
+
+test('selectNewComments drops ids already handled', () => {
+  assert.deepEqual(selectNewComments([comment(1), comment(2)], [1]).map((c) => c.id), [2]);
+});
+
+test('selectNewMentions keeps only mentions', () => {
+  const rows = [mention('a'), mention('b', 'ci_activity'), mention('c', 'author'), mention('d')];
+  assert.deepEqual(selectNewMentions(rows, []).map((n) => n.id), ['a', 'd']);
+});
+
+test('selectNewMentions drops ids already handled', () => {
+  assert.deepEqual(selectNewMentions([mention('a'), mention('b')], ['a']).map((n) => n.id), ['b']);
+});
+
+test('fetchCommentPage builds the repo-wide comment url', async () => {
+  let requested;
+  const fetchImpl = async (url) => {
+    requested = url;
+    return new Response(JSON.stringify([comment(5)]), { status: 200, headers: { etag: 'W/"c"' } });
+  };
+
+  const page = await fetchCommentPage({ repo: 'o/r', fetchImpl });
+
+  assert.match(requested, /\/repos\/o\/r\/issues\/comments\?sort=created/);
+  assert.equal(page.comments.length, 1);
+  assert.equal(page.etag, 'W/"c"');
+});
+
+test('fetchMentionPage reports 304 without touching the body', async () => {
+  const fetchImpl = async () => new Response(null, { status: 304 });
+  const page = await fetchMentionPage({ etag: 'W/"m"', fetchImpl });
+
+  assert.equal(page.notModified, true);
+  assert.equal(page.etag, 'W/"m"');
+});
+
+test('renderCommentPrompt fills the comment body', () => {
+  const text = renderCommentPrompt('{{repo}} {{author}} {{body}}', 'o/r', comment(3, { body: 'hi' }));
+  assert.equal(text, 'o/r someone hi');
+});
+
+test('renderMentionPrompt uses the repository and subject title', () => {
+  const text = renderMentionPrompt('{{repo}} / {{body}}', mention('x'));
+  assert.equal(text, 'o/r / a thread');
 });
