@@ -78,14 +78,20 @@ npx -y @deepseek-ai/dsh plugin --profile desktop add /path/to/dsh-issue-watch
 
 改 `~/.dsh/profiles/desktop/cordis.patch.yml` 里的 `repos` 和 `workspacePath`，重启 dsh。
 
-`workspacePath` 必须是本地已 clone 的仓库，私有会话的 cwd 就是它。
+`workspacePath` 必须是本地已 clone 的仓库，私有会话的 cwd 就是它。盯多个仓库时，给每个仓库单独指定目录，否则它们会共用一个 cwd、agent 读错代码：
+
+```yaml
+repos:
+  - { repo: 'RailtownAI/railtracks', path: '/abs/path/to/railtracks' }
+  - { repo: 'agentscope-ai/agentscope', path: '/abs/path/to/agentscope' }
+```
 
 ## 配置
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `repos` | 必填 | `owner/repo` 数组 |
-| `workspacePath` | 必填 | 本地仓库绝对路径 |
+| `repos` | 必填 | `owner/repo` 数组；也可写 `{ repo, path }` 给每个仓库绑自己的本地目录 |
+| `workspacePath` | 见上 | 没单独给 `path` 的仓库共用这个目录；每个仓库都给了 path 时可省 |
 | `issueIntervalSeconds` | 5 | 3–3600 |
 | `commentIntervalSeconds` | 30 | 15–3600 |
 | `mentionIntervalSeconds` | 60 | 15–3600 |
@@ -136,7 +142,6 @@ import('./poll.js').then(async (m) => {
 
 - **依赖 qqbot 的私有结构**。会话映射读的是 `~/.dsh-qqbot/model-prefs.json`，没走公开 API（也没得走）。qqbot 换存储格式或挪目录，投递会失效——表现是日志里一直提示「no live QQ session」，不会静默出错。
 - **dsh 重启后要激活一次**。session records 在内存里，重启后得先在 QQ 里说句话，插件才认得到会话。这期间按 `fallbackLocalSession` 处理。
-- **多个仓库共用一个 cwd**。`repos` 是数组但 `workspacePath` 只有一个，所有私有会话都在同一个目录里干活。
 - **同一仓库可能并发两个会话**，都改同一份代码。`maxConcurrent` 只限制总数，没做按仓库串行。
 - **失败只打日志**，连续拉取失败不会通知你。
 - **issue 正文是不可信输入**。prompt 里已经用分隔标记包住它并声明当作数据，但这只是软约束；真正可靠的做法是配 `approval`，让写文件、跑命令这类动作必须人工确认。

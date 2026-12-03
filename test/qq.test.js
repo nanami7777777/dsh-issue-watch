@@ -47,6 +47,34 @@ test('resolveConfig defaults to QQ delivery with a local fallback', () => {
   assert.match(resolved.qqPrefsFile, /\.dsh-qqbot\/model-prefs\.json$/);
 });
 
+test('resolveConfig accepts a per-repo checkout', () => {
+  const resolved = resolveConfig({
+    repos: ['a/b', { repo: 'c/d', path: '/repos/d' }],
+    workspacePath: '/repos/shared',
+  });
+  assert.deepEqual(resolved.repos, ['a/b', 'c/d']);
+  assert.deepEqual(resolved.repoPaths, { 'c/d': '/repos/d' });
+});
+
+test('resolveConfig needs a checkout for every repo', () => {
+  assert.throws(() => resolveConfig({ repos: ['a/b'] }), /no local checkout for a\/b/);
+});
+
+test('resolveConfig rejects duplicate repos', () => {
+  assert.throws(
+    () => resolveConfig({ repos: [{ repo: 'a/b', path: '/x' }, { repo: 'a/b', path: '/y' }] }),
+    /duplicate repo/,
+  );
+});
+
+test('resolveConfig rejects a malformed repo object', () => {
+  assert.throws(() => resolveConfig({ repos: [{ path: '/x' }] }), /invalid repo/);
+  assert.throws(
+    () => resolveConfig({ repos: [{ repo: 'a/b', path: '' }] }),
+    /non-empty absolute path/,
+  );
+});
+
 test('resolveConfig defaults to an unattended approval stance', () => {
   const resolved = resolveConfig({ repos: ['o/r'], workspacePath: '/tmp' });
   assert.equal(resolved.approvalPolicy, 'never');

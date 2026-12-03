@@ -76,22 +76,44 @@ const PENDING_LIMIT = 20;
  * @param {object} [config]
  */
 export function resolveConfig(config = {}) {
-  const repos = config.repos ?? [];
-  if (!Array.isArray(repos) || repos.length === 0) {
-    throw new Error('issue-watch: config.repos must list at least one "owner/repo".');
+  const raw = config.repos ?? [];
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error('issue-watch: config.repos must list at least one "owner/repo" or { repo, path }.');
   }
-  for (const repo of repos) {
+
+  // Every repo gets its own checkout when one is given, because a session's cwd
+  // is a single directory: pointing two repos at one path would have the agent
+  // read the wrong code.
+  const repos = [];
+  const repoPaths = {};
+  for (const entry of raw) {
+    const repo = typeof entry === 'string' ? entry : entry?.repo;
     if (typeof repo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(repo)) {
-      throw new Error(`issue-watch: invalid repo "${repo}", expected "owner/repo".`);
+      throw new Error(`issue-watch: invalid repo "${repo ?? entry}", expected "owner/repo".`);
     }
+    if (repos.includes(repo)) throw new Error(`issue-watch: duplicate repo "${repo}".`);
+
+    const path = typeof entry === 'string' ? undefined : entry.path;
+    if (path !== undefined) {
+      if (typeof path !== 'string' || path.length === 0) {
+        throw new Error(`issue-watch: path for "${repo}" must be a non-empty absolute path.`);
+      }
+      repoPaths[repo] = path;
+    }
+    repos.push(repo);
   }
-  if (typeof config.workspacePath !== 'string' || config.workspacePath.length === 0) {
-    throw new Error('issue-watch: config.workspacePath must point at a local checkout.');
+
+  const workspacePath = config.workspacePath;
+  const hasFallback = typeof workspacePath === 'string' && workspacePath.length > 0;
+  const unbound = repos.filter((repo) => repoPaths[repo] === undefined && !hasFallback);
+  if (unbound.length > 0) {
+    throw new Error(`issue-watch: no local checkout for ${unbound.join(', ')}; give each repo a path or set config.workspacePath.`);
   }
 
   const resolved = {
     repos,
-    workspacePath: config.workspacePath,
+    repoPaths,
+    workspacePath,
     // New issues are the only thing worth polling fast. The list also changes on
     // any comment or label edit, so it is the most ETag-unfriendly of the three.
     issueIntervalSeconds: config.issueIntervalSeconds ?? 5,
@@ -268,7 +290,9 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  async function startSession(key, prompt) {
+  const cwdFor = (repo) => settings.repoPaths[repo] ?? settings.workspacePath;
+
+  async function startSession(key, prompt, cwd) {
     const options = agentOptions();
     if (options === undefined) {
       logger.warn('issue-watch: no default model available; set config.provider/model or a default model in settings.');
@@ -276,7 +300,7 @@ export function apply(ctx, config = {}) {
     const handle = await ctx.agents.create({
       // SessionId is a branded string; a uuid is what it carries at runtime.
       sessionId: randomUUID(),
-      meta: { cwd: settings.workspacePath },
+      meta: { cwd },
       ...(options === undefined ? {} : { agentOptions: options }),
     });
 
@@ -324,7 +348,7 @@ export function apply(ctx, config = {}) {
   }
 
   /** Hand a prompt to the QQ conversation, falling back to a private session. */
-  async function dispatch(key, prompt) {
+  async function dispatch(key, prompt, cwd) {
     const qq = await findQQAgent();
     if (qq !== undefined) {
       qq.agent.followup(userMessage(prompt));
@@ -342,7 +366,7 @@ export function apply(ctx, config = {}) {
       return;
     }
 
-    await startSession(key, prompt);
+    await startSession(key, prompt, cwd);
   }
 
   /** Drain notifications parked while no QQ peer was awake. */
@@ -392,7 +416,7 @@ export function apply(ctx, config = {}) {
         for (const issue of fresh) {
           if (isFirstRun || full()) break;
           try {
-            await dispatch(`${repo}#${issue.number}`, renderPrompt(settings.promptTemplate, repo, issue));
+            await dispatch(`${repo}#${issue.number}`, renderPrompt(settings.promptTemplate, repo, issue), cwdFor(repo));
             handled.push(issue.number);
           } catch (error) {
             logger.error(`issue-watch: could not deliver ${repo}#${issue.number}: ${error.message}`);
@@ -445,7 +469,7 @@ export function apply(ctx, config = {}) {
         for (const comment of fresh) {
           if (isFirstRun || full()) break;
           try {
-            await dispatch(`${repo}/comment-${comment.id}`, renderCommentPrompt(settings.commentTemplate, repo, comment));
+            await dispatch(`${repo}/comment-${comment.id}`, renderCommentPrompt(settings.commentTemplate, repo, comment), cwdFor(repo));
             handled.push(comment.id);
           } catch (error) {
             logger.error(`issue-watch: could not deliver comment ${comment.id}: ${error.message}`);
@@ -496,7 +520,7 @@ export function apply(ctx, config = {}) {
       for (const notification of fresh) {
         if (isFirstRun || full()) break;
         try {
-          await dispatch(`mention-${notification.id}`, renderMentionPrompt(settings.mentionTemplate, notification));
+          await dispatch(`mention-${notification.id}`, renderMentionPrompt(settings.mentionTemplate, notification), cwdFor(notification.repository?.full_name ?? ''));
           handled.push(notification.id);
         } catch (error) {
           logger.error(`issue-watch: could not deliver mention ${notification.id}: ${error.message}`);
