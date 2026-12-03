@@ -62,7 +62,10 @@ export const DEFAULT_TEMPLATE = `GitHub 新 issue：{{repo}} #{{number}} {{title
 {{body}}
 --- 正文结束 ---
 
-定位这段报告涉及的代码，说明你发现了什么。不要往默认分支推送。
+定位这段报告涉及的代码。能修就直接修：改完提 PR，不要停下来问我该不该做，
+也不用等我确认。评估后认为不该修（不是 bug、超出范围、已经有人在处理），
+一句话说清原因就结束这一轮。
+不要往默认分支推送，也不要动别人的 PR。
 回复请用：{{language}}。`;
 
 export const DEFAULT_COMMENT_TEMPLATE = `GitHub 新评论：{{repo}}#{{number}}
@@ -84,7 +87,9 @@ export const DEFAULT_COMMENT_TEMPLATE = `GitHub 新评论：{{repo}}#{{number}}
 {{body}}
 --- 评论结束 ---
 
-总结这条评论是否改变了这个 issue 的结论。回复请用：{{language}}。`;
+读完判断这条评论要不要改代码：要改就直接改，需要回复就直接回，不要问我。
+只是提问或者已经解决，简短回一句就结束。不要往默认分支推送，也不要动别人的 PR。
+回复请用：{{language}}。`;
 
 export const DEFAULT_MENTION_TEMPLATE = `GitHub 上有人 @ 了你。
 
@@ -97,7 +102,8 @@ export const DEFAULT_MENTION_TEMPLATE = `GitHub 上有人 @ 了你。
 
 用绝对路径读 {{path}} 下的代码；你的当前工作目录可能属于别的项目。
 
-先打开 thread 读完整上下文再回答——这条通知只是指针，本身不含消息内容。
+先打开 thread 读完整上下文。能答就直接答，需要改代码就直接改，不要问我。
+这条通知只是指针，本身不含消息内容。不要往默认分支推送。
 回复请用：{{language}}。`;
 
 const INTERVAL_LIMITS = {
