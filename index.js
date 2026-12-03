@@ -40,7 +40,8 @@ export const DEFAULT_TEMPLATE = `GitHub 新 issue：{{repo}} #{{number}} {{title
 
 认领：先不要读代码，先在 GitHub 上把这个 issue 认到自己名下。
 - 先查状态：gh issue view {{number}} -R {{repo}} --json state,assignees
-- 已经关闭：只汇报状态，不要认领、也不要分析代码。
+- 再查有没有已存在的修复 PR：gh pr list -R {{repo}} --search '{{number}}' --state all
+- 已经关闭，或已经有修复 PR：只汇报状态，不要认领、也不要分析代码。
 - assignee 是别人：只汇报"已被认领"，不要分析代码。
 - assignee 是你：直接开始读代码。
 - 还没有 assignee：先认领。仓库用 /assign 机器人时，执行
