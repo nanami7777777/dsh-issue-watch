@@ -158,7 +158,7 @@ import('./poll.js').then(async (m) => {
 ## 已知限制
 
 - **依赖 qqbot 的私有结构**。会话映射读的是 `~/.dsh-qqbot/model-prefs.json`，没走公开 API（也没得走）。qqbot 换存储格式或挪目录，投递会失效——表现是日志里一直提示「no live QQ session」，不会静默出错。
-- **dsh 重启后要激活一次**。session records 在内存里，重启后得先在 QQ 里说句话，插件才认得到会话。这期间按 `fallbackLocalSession` 处理。
+- **dsh 重启 / 插件热重载后要激活一次**。session records 在内存里，`ctx.agents.get()` 只认活着的 agent。改配置触发的热重载会把 qqbot 挂的 agent 一起卸掉，于是投递退回私有会话。**在 QQ 里随便说一句话就会恢复**（qqbot 会 resume 那个会话，插件下一轮就能认到）。这是任何配置改动后都要付的一次成本。
 - **同一仓库可能并发两个会话**，都改同一份代码。`maxConcurrent` 只限制总数，没做按仓库串行。
 - **单页上限会漏条目**。评论和 issue 都只取最新一页（评论 `per_page=100`，issue 30 条）。如果两次轮询之间新增超过一页，最早那几条既不会被记录也不会投递。高频仓库（比如 agentscope）实际可能触发。修法是翻页补齐，或在检测到"整页都是新的"时告警——目前没做。
 - **失败只打日志**，连续拉取失败不会通知你。
