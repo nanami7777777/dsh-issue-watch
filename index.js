@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
 import {
   fetchCommentPage,
   fetchIssuePage,
@@ -14,6 +16,9 @@ import {
   selectNewIssues,
   selectNewMentions,
 } from './poll.js';
+import { DEFAULT_PREFS_FILE, readQQPrefs, selectQQSessionIds } from './qq.js';
+
+const execFileAsync = promisify(execFile);
 
 export const name = 'issue-watch';
 export const inject = ['agents'];
@@ -61,6 +66,9 @@ const INTERVAL_LIMITS = {
   mentionIntervalSeconds: [15, 3600],
 };
 
+/** Parked notifications, so a plugin start before the user touches QQ loses nothing. */
+const PENDING_LIMIT = 20;
+
 /**
  * Validate deployment settings before any timer starts.
  * Fails loudly rather than silently polling nothing.
@@ -97,7 +105,20 @@ export function resolveConfig(config = {}) {
     mentionTemplate: config.mentionTemplate ?? DEFAULT_MENTION_TEMPLATE,
     stateFile: config.stateFile ?? join(homedir(), '.dsh', 'issue-watch-state.json'),
     fetchImpl: config.fetchImpl,
+    // Delivery. `deliverToQQ` routes the prompt into the live QQ conversation so
+    // the answer lands where the user reads it; `fallbackLocalSession` keeps the
+    // work happening in a plain dsh session when no QQ peer is awake yet.
+    deliverToQQ: config.deliverToQQ ?? true,
+    fallbackLocalSession: config.fallbackLocalSession ?? true,
+    qqSessionId: config.qqSessionId,
+    qqAppId: config.qqAppId,
+    qqPrefsFile: config.qqPrefsFile ?? DEFAULT_PREFS_FILE,
   };
+
+  if (resolved.qqSessionId !== undefined
+    && (typeof resolved.qqSessionId !== 'string' || resolved.qqSessionId.length === 0)) {
+    throw new Error('issue-watch: qqSessionId, when set, must be a non-empty session id.');
+  }
 
   for (const [key, [min, max]] of Object.entries(INTERVAL_LIMITS)) {
     if (!Number.isInteger(resolved[key]) || resolved[key] < min || resolved[key] > max) {
@@ -125,6 +146,29 @@ async function saveState(file, state) {
 }
 
 /**
+ * Where the GitHub token comes from, in priority order.
+ *
+ * The `gh` fallback exists because a desktop app never inherits a shell's
+ * `GITHUB_TOKEN`, and pasting a PAT into a YAML file that gets committed is
+ * worse than shelling out to a CLI the user already authenticated.
+ *
+ * @param {object} config
+ * @returns {Promise<string | undefined>}
+ */
+export async function resolveToken(config = {}) {
+  if (typeof config.token === 'string' && config.token.length > 0) return config.token;
+  if (process.env.GITHUB_TOKEN) return process.env.GITHUB_TOKEN;
+  if (process.env.GH_TOKEN) return process.env.GH_TOKEN;
+  try {
+    const { stdout } = await execFileAsync('gh', ['auth', 'token'], { timeout: 5000 });
+    const token = stdout.trim();
+    return token.length > 0 ? token : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Build the user message the agent will see.
  *
  * Written out rather than imported from @deepseek-ai/dsh-llm/message so the
@@ -144,11 +188,18 @@ function userMessage(text) {
 export function apply(ctx, config = {}) {
   const settings = resolveConfig(config);
   const logger = ctx.logger('issue-watch');
-  const token = config.token ?? process.env.GITHUB_TOKEN;
 
-  if (!token) {
-    // Unauthenticated quota is 60 requests/hour shared by the whole IP.
-    logger.warn('issue-watch: no GITHUB_TOKEN; the 60/hour anonymous limit will run out almost immediately.');
+  // Anonymous access allows 60 requests/hour per IP, which a 5-second poll
+  // exhausts in five minutes. The `gh` fallback means an already logged-in
+  // machine needs no secret in the config file.
+  let tokenCache;
+  async function authToken() {
+    if (tokenCache !== undefined) return tokenCache;
+    tokenCache = await resolveToken(config);
+    if (tokenCache === undefined) {
+      logger.warn('issue-watch: no token from config, GITHUB_TOKEN/GH_TOKEN, or `gh auth token`; the anonymous 60/hour limit will run out fast.');
+    }
+    return tokenCache;
   }
 
   /** @type {Map<string, { dispose(): Promise<void> }>} */
@@ -197,9 +248,69 @@ export function apply(ctx, config = {}) {
 
   const full = () => running >= settings.maxConcurrent;
 
+  /** @type {{ key: string, prompt: string }[]} */
+  const pending = [];
+
+  /**
+   * The live agent behind a QQ conversation, if there is one.
+   *
+   * `ctx.agents.get()` only answers for agents registered in this process, and
+   * qqbot only registers one once it has opened the session for an incoming
+   * message. So a hit here means the full round trip is possible: the agent
+   * runs the prompt, and qqbot's outbound router recognises the session id and
+   * pushes the answer back to QQ. A miss is not an error — it means the user
+   * has not messaged the bot since dsh started.
+   */
+  async function findQQAgent() {
+    if (!settings.deliverToQQ) return undefined;
+    const prefs = await readQQPrefs(settings.qqPrefsFile);
+    const ids = selectQQSessionIds(prefs, { sessionId: settings.qqSessionId, appId: settings.qqAppId });
+    for (const id of ids) {
+      const agent = ctx.agents.get(id);
+      if (agent !== undefined) return { agent, sessionId: id };
+    }
+    return undefined;
+  }
+
+  /** Hand a prompt to the QQ conversation, falling back to a private session. */
+  async function dispatch(key, prompt) {
+    const qq = await findQQAgent();
+    if (qq !== undefined) {
+      qq.agent.followup(userMessage(prompt));
+      logger.info(`issue-watch: ${key} -> QQ session ${qq.sessionId}`);
+      return;
+    }
+
+    if (settings.deliverToQQ && !settings.fallbackLocalSession) {
+      pending.push({ key, prompt });
+      if (pending.length > PENDING_LIMIT) pending.shift();
+      logger.warn(
+        `issue-watch: no live QQ session for ${key}; queued (${pending.length} pending). `
+        + 'Send any QQ message to the bot to wake the session; the queue flushes on the next round.',
+      );
+      return;
+    }
+
+    await startSession(key, prompt);
+  }
+
+  /** Drain notifications parked while no QQ peer was awake. */
+  async function flushPending() {
+    if (pending.length === 0) return;
+    const qq = await findQQAgent();
+    if (qq === undefined) return;
+
+    const items = pending.splice(0, pending.length);
+    for (const item of items) {
+      qq.agent.followup(userMessage(item.prompt));
+      logger.info(`issue-watch: queued ${item.key} -> QQ session ${qq.sessionId}`);
+    }
+  }
+
   /** Poll new issues for every configured repo. */
   async function pollIssues() {
     const signal = AbortSignal.timeout(20000);
+    await flushPending();
     await withState(async (state) => {
       for (const repo of settings.repos) {
         if (full()) return;
@@ -210,7 +321,7 @@ export function apply(ctx, config = {}) {
 
         let page;
         try {
-          page = await fetchIssuePage({ repo, etag: previous.etag, token, signal, fetchImpl: settings.fetchImpl });
+          page = await fetchIssuePage({ repo, etag: previous.etag, token: await authToken(), signal, fetchImpl: settings.fetchImpl });
         } catch (error) {
           logger.error(`issue-watch: issues ${repo} failed: ${error.message}`);
           continue;
@@ -223,9 +334,9 @@ export function apply(ctx, config = {}) {
         for (const issue of fresh) {
           if (isFirstRun || full()) break;
           try {
-            await startSession(`${repo}#${issue.number}`, renderPrompt(settings.promptTemplate, repo, issue));
+            await dispatch(`${repo}#${issue.number}`, renderPrompt(settings.promptTemplate, repo, issue));
           } catch (error) {
-            logger.error(`issue-watch: could not start a session for ${repo}#${issue.number}: ${error.message}`);
+            logger.error(`issue-watch: could not deliver ${repo}#${issue.number}: ${error.message}`);
           }
         }
 
@@ -244,6 +355,7 @@ export function apply(ctx, config = {}) {
   /** Poll repository-wide comments for every configured repo. */
   async function pollComments() {
     const signal = AbortSignal.timeout(20000);
+    await flushPending();
     await withState(async (state) => {
       for (const repo of settings.repos) {
         if (full()) return;
@@ -253,7 +365,7 @@ export function apply(ctx, config = {}) {
 
         let page;
         try {
-          page = await fetchCommentPage({ repo, etag: previous.etag, token, signal, fetchImpl: settings.fetchImpl });
+          page = await fetchCommentPage({ repo, etag: previous.etag, token: await authToken(), signal, fetchImpl: settings.fetchImpl });
         } catch (error) {
           logger.error(`issue-watch: comments ${repo} failed: ${error.message}`);
           continue;
@@ -266,9 +378,9 @@ export function apply(ctx, config = {}) {
         for (const comment of fresh) {
           if (isFirstRun || full()) break;
           try {
-            await startSession(`${repo}/comment-${comment.id}`, renderCommentPrompt(settings.commentTemplate, repo, comment));
+            await dispatch(`${repo}/comment-${comment.id}`, renderCommentPrompt(settings.commentTemplate, repo, comment));
           } catch (error) {
-            logger.error(`issue-watch: could not start a session for comment ${comment.id}: ${error.message}`);
+            logger.error(`issue-watch: could not deliver comment ${comment.id}: ${error.message}`);
           }
         }
 
@@ -287,6 +399,7 @@ export function apply(ctx, config = {}) {
   /** Poll the notification inbox for mentions. */
   async function pollMentions() {
     const signal = AbortSignal.timeout(20000);
+    await flushPending();
     await withState(async (state) => {
       if (full()) return;
 
@@ -294,7 +407,7 @@ export function apply(ctx, config = {}) {
 
       let page;
       try {
-        page = await fetchMentionPage({ etag: previous.etag, token, signal, fetchImpl: settings.fetchImpl });
+        page = await fetchMentionPage({ etag: previous.etag, token: await authToken(), signal, fetchImpl: settings.fetchImpl });
       } catch (error) {
         logger.error(`issue-watch: mentions failed: ${error.message}`);
         return;
@@ -307,9 +420,9 @@ export function apply(ctx, config = {}) {
       for (const notification of fresh) {
         if (isFirstRun || full()) break;
         try {
-          await startSession(`mention-${notification.id}`, renderMentionPrompt(settings.mentionTemplate, notification));
+          await dispatch(`mention-${notification.id}`, renderMentionPrompt(settings.mentionTemplate, notification));
         } catch (error) {
-          logger.error(`issue-watch: could not start a session for mention ${notification.id}: ${error.message}`);
+          logger.error(`issue-watch: could not deliver mention ${notification.id}: ${error.message}`);
         }
       }
 
@@ -350,6 +463,38 @@ export function apply(ctx, config = {}) {
   schedule('issues', settings.issueIntervalSeconds, pollIssues);
   if (settings.watchComments) schedule('comments', settings.commentIntervalSeconds, pollComments);
   if (settings.watchMentions) schedule('mentions', settings.mentionIntervalSeconds, pollMentions);
+
+  // One line the user can grep for after install: it says whether the first
+  // issue will land in QQ or in a private dsh session, and why.
+  void (async () => {
+    logger.info(
+      `issue-watch: watching ${settings.repos.join(', ')} `
+      + `(issues ${settings.issueIntervalSeconds}s, comments ${settings.watchComments ? `${settings.commentIntervalSeconds}s` : 'off'}, `
+      + `mentions ${settings.watchMentions ? `${settings.mentionIntervalSeconds}s` : 'off'})`,
+    );
+    if (!settings.deliverToQQ) {
+      logger.info('issue-watch: QQ delivery disabled; results open in a private dsh session');
+      return;
+    }
+    const prefs = await readQQPrefs(settings.qqPrefsFile);
+    const ids = selectQQSessionIds(prefs, { sessionId: settings.qqSessionId, appId: settings.qqAppId });
+    if (ids.length === 0) {
+      logger.warn(
+        `issue-watch: no QQ session bound in ${settings.qqPrefsFile}. `
+        + 'Message the bot once, then set qqSessionId (or restart) to route results into QQ.',
+      );
+      return;
+    }
+    const qq = await findQQAgent();
+    if (qq === undefined) {
+      logger.warn(
+        `issue-watch: ${ids.length} QQ session(s) known but none live in this process. `
+        + 'Message the bot once to wake it; until then new items go to a private dsh session.',
+      );
+      return;
+    }
+    logger.info(`issue-watch: results will be delivered to QQ session ${qq.sessionId}`);
+  })();
 
   ctx.effect(() => () => {
     for (const handle of handles.values()) void handle.dispose();

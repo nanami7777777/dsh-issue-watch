@@ -1,22 +1,25 @@
 {
   "name": "dsh-issue-watch",
-  "version": "0.1.0",
-  "description": "Watch GitHub repositories for new issues and start one DeepSeek Harness session per issue.",
+  "version": "0.2.0",
+  "description": "Watch GitHub repositories for new issues, comments and mentions, then deliver each one into your live dsh QQ session.",
   "type": "module",
   "main": "index.js",
   "exports": {
     ".": "./index.js",
-    "./poll": "./poll.js"
+    "./poll": "./poll.js",
+    "./qq": "./qq.js"
   },
   "files": [
     "index.js",
     "poll.js",
+    "qq.js",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "smoke": "node scripts/smoke.mjs"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0"

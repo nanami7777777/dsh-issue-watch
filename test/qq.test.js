@@ -1,0 +1,55 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { resolveConfig } from '../index.js';
+import { readQQPrefs, selectQQSessionIds } from '../qq.js';
+
+const prefs = {
+  sessionIds: {
+    'qqbot:1906601838:c2c:B2CB3FC2E6FC2FDE12883B5494546B5D': 'session-11d407f1',
+    'qqbot:1906601838:group:AAAA': 'session-22e',
+    'qqbot:9999:c2c:OTHER': 'session-33f',
+  },
+};
+
+test('selectQQSessionIds reads every bound peer', () => {
+  assert.deepEqual(selectQQSessionIds(prefs), ['session-11d407f1', 'session-22e', 'session-33f']);
+});
+
+test('selectQQSessionIds scopes by appId so a second bot cannot steal routing', () => {
+  assert.deepEqual(
+    selectQQSessionIds(prefs, { appId: '1906601838' }),
+    ['session-11d407f1', 'session-22e'],
+  );
+});
+
+test('an explicit session id wins over the file contents', () => {
+  assert.deepEqual(selectQQSessionIds(prefs, { sessionId: 'session-manual' }), ['session-manual']);
+});
+
+test('selectQQSessionIds tolerates a missing or hostile prefs file', () => {
+  assert.deepEqual(selectQQSessionIds({}), []);
+  assert.deepEqual(selectQQSessionIds(undefined), []);
+  assert.deepEqual(selectQQSessionIds({ sessionIds: 'nope' }), []);
+  assert.deepEqual(selectQQSessionIds({ sessionIds: { k: 42, j: '' } }), []);
+});
+
+test('readQQPrefs returns an empty object when the file is absent or corrupt', async () => {
+  assert.deepEqual(await readQQPrefs('/nonexistent/model-prefs.json'), {});
+  const corrupt = new URL('./fixtures/corrupt-prefs.json', import.meta.url).pathname;
+  assert.deepEqual(await readQQPrefs(corrupt), {});
+});
+
+test('resolveConfig defaults to QQ delivery with a local fallback', () => {
+  const resolved = resolveConfig({ repos: ['o/r'], workspacePath: '/tmp' });
+  assert.equal(resolved.deliverToQQ, true);
+  assert.equal(resolved.fallbackLocalSession, true);
+  assert.equal(resolved.qqSessionId, undefined);
+  assert.match(resolved.qqPrefsFile, /\.dsh-qqbot\/model-prefs\.json$/);
+});
+
+test('resolveConfig rejects an empty qqSessionId', () => {
+  assert.throws(
+    () => resolveConfig({ repos: ['o/r'], workspacePath: '/tmp', qqSessionId: '' }),
+    /qqSessionId/,
+  );
+});

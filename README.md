@@ -12,12 +12,15 @@
 | 新评论 | `/repos/{o}/{r}/issues/comments` | 30 秒 | comment id |
 | @我 | `/notifications?all=true` | 60 秒 | notification id |
 
-发现新条目后：
+发现新条目后，优先投递到**你正在用的那个 QQ 会话**：
 
 ```
-ctx.agents.create({ sessionId, meta: { cwd } })
-  └─ agent.followup(内容)   ← 只有 followup 会唤醒 agent
+ctx.agents.get(<qqSessionId>)   ← 从 ~/.dsh-qqbot/model-prefs.json 拿到
+  └─ agent.followup(内容)        ← 只有 followup 会唤醒 agent
+        └─ qqbot 出站路由认得出这个 session，答案直接发到 QQ
 ```
+
+拿不到活的 QQ 会话时（dsh 刚重启、你还没发过消息），退化成一个私有 dsh 会话继续干活，或者挂起排队等 QQ 醒来——由 `fallbackLocalSession` 决定。
 
 首次见到某个仓库/收件箱时，只登记现有条目、不动作，否则一装上去就是几十个会话。
 
@@ -25,23 +28,47 @@ ctx.agents.create({ sessionId, meta: { cwd } })
 
 别调到 3 秒以下：除了触发 GitHub 的 secondary rate limit，也拿不到收益——issue 从创建到能被 API 查到本身就有几秒延迟。
 
-## 现在的状态：一半
+## 结果怎么进 QQ
 
-| 环节 | 状态 |
-|---|---|
-| 检测新 issue | 完成，11 个单测覆盖 |
-| 自动开会话处理 | 完成 |
-| **把结果推回 QQ** | **未接** |
+qqbot 的出站路由只有一条判据（`lib/transport/outbound.js`）：
 
-没接的原因不是漏了：`@tencent-connect/dsh-qqbot@0.5.5` 的 `lib/index.d.ts` 只导出了 `name` / `inject` / `Config` / `apply`，**没有在 Cordis Context 上声明任何服务**。它只负责「QQ 消息 → agent」，没有对外开放「agent → QQ」的出站接口，别的插件调不到。
+```js
+const record = this.manager.findBySessionId(session.header.id);
+if (record === undefined) return;   // 认不出来就静默丢弃
+```
 
-三条后续路径，按可行性排：
+它不认「谁创建了这个 agent」，只认 session id 是不是自己记录的。而 sessionKey → sessionId 的映射落在磁盘上：
 
-1. **等官方露出站 API**（比如 `ctx.im.send(conversationId, text)`），这是正路，可以提 issue。
-2. **给新会话挂 qqbot 的 agent preset**，让 agent 自己带着 QQ 工具去发 —— 前提是工具能拿到目标 openid，需要实测。
-3. **读 profile 里的机器人凭据直连 QQ API** —— 能跑，但脆，凭据结构或 API 版本一变就断。
+```json
+{ "sessionIds": { "qqbot:1906601838:c2c:B2CB…6B5D": "session-11d407f1-…" } }
+```
 
-目前的产出落在 dsh 的会话列表里，能直接点开看。
+所以插件要做的事很简单：读出这个 id，`ctx.agents.get(id)` 拿到活着的 agent，往里 `followup`。**同一个 agent 干活，答案自然从原来的通道出去**，不需要任何出站 API——qqbot 根本没提供。
+
+一个前提：`findBySessionId` 查的是内存里的 records，而 records 只在收到 QQ 消息时创建。所以 **dsh 重启后要先在 QQ 里说一句话**，插件才会认到活的会话。启动日志会直接告诉你当前状态：
+
+```
+issue-watch: results will be delivered to QQ session session-11d407f1-…
+```
+
+或
+
+```
+issue-watch: 1 QQ session(s) known but none live in this process. Message the bot once to wake it.
+```
+
+### 顺带：让 QQ 会话能读你的仓库
+
+qqbot 的 agent 工作目录默认是 `~/.dsh-qqbot/workspace`（空目录），所以 QQ 里的 agent 看不见你 clone 的代码。这是个配置项，不是硬编码：
+
+```yaml
+- id: im-qqbot
+  config:
+    cwd: /absolute/path/to/your/local/repo   # 默认 ~/.dsh-qqbot/workspace
+    sessionIdleTimeout: 0                    # 0 = 不回收空闲会话
+```
+
+两处副作用：`cwd` 是全局的（私聊群聊共用一个），且 `sendFile.restrictPaths` 的路径白名单是 `media + cwd + extraRoots`，改了 cwd 白名单跟着变。
 
 ## 安装
 
@@ -51,7 +78,7 @@ npx -y @deepseek-ai/dsh plugin --profile desktop add /path/to/dsh-issue-watch
 
 改 `~/.dsh/profiles/desktop/cordis.patch.yml` 里的 `repos` 和 `workspacePath`，重启 dsh。
 
-`workspacePath` 必须是本地已 clone 的仓库，新会话的 cwd 就是它 —— agent 需要在那里读代码。
+`workspacePath` 必须是本地已 clone 的仓库，私有会话的 cwd 就是它。
 
 ## 配置
 
@@ -64,37 +91,59 @@ npx -y @deepseek-ai/dsh plugin --profile desktop add /path/to/dsh-issue-watch
 | `mentionIntervalSeconds` | 60 | 15–3600 |
 | `watchComments` | true | 关掉就完全不轮询评论，也不占配额 |
 | `watchMentions` | true | 同上，@我 这条最不稳，出问题可以单独关 |
-| `maxConcurrent` | 2 | 1–10，同时跑的会话数上限 |
-| `token` | `$GITHUB_TOKEN` | **强烈建议配**，见下 |
+| `maxConcurrent` | 2 | 1–10，同时跑的私有会话数上限 |
+| `deliverToQQ` | true | 投递到活着的 QQ 会话 |
+| `fallbackLocalSession` | true | 没有 QQ 会话时另开私有会话；`false` 改为排队等 QQ |
+| `qqSessionId` | 自动 | 写死目标会话 id，多个 QQ 对端时用它避免发错人 |
+| `qqAppId` | 自动 | 按 appId 收窄候选，多个机器人共用一个 dsh 时用 |
+| `qqPrefsFile` | `~/.dsh-qqbot/model-prefs.json` | 会话映射文件位置 |
+| `token` | 见下 | GitHub token |
 | `stateFile` | `~/.dsh/issue-watch-state.json` | ETag 和已见编号 |
 | `promptTemplate` | 内置 | issue，支持 `{{repo}} {{number}} {{title}} {{url}} {{author}} {{body}}` |
 | `commentTemplate` | 内置 | 评论，同上 |
 | `mentionTemplate` | 内置 | @我，支持 `{{repo}} {{body}}`（body 是 subject 标题） |
 
-`token` 不配就走匿名配额，**60 次/小时**，和 60 秒轮询正好打平，实测很容易直接归零（返回 403）。认证后是 5000/小时。
+`token` 的取用顺序：`config.token` → `$GITHUB_TOKEN` → `$GH_TOKEN` → `gh auth token`。
 
-建议单独建一个 fine-grained PAT，只给目标仓库的 Issues 读权限。别直接复用 `gh auth token` 拿到的那个 —— 它的 scope 通常是整个 `repo`。
+桌面应用不会继承你 shell 里的环境变量，所以默认会去问 `gh`。匿名配额只有 **60 次/小时**，5 秒轮询五分钟就打光（返回 403）；认证后是 5000/小时，全账号所有 PAT 共享一个滚动窗口。
+
+想更干净就单独建一个 fine-grained PAT，只给目标仓库的 Issues 读权限——`gh auth token` 拿到的是整个 `repo` scope。
 
 ## 验证
 
 ```bash
-npm test
+npm test     # 26 个单测，纯函数，不打网络
+npm run smoke  # 端到端：假 ctx + 假 GitHub，跑两轮，断言任务真的进了 QQ 会话
 ```
 
-只测纯函数（过滤、去重、条件请求、配置校验），不打网络。
+冒烟脚本的输出：
 
-手工验证检测逻辑：
+```
+issue-watch: o/r first run, recorded 1 existing issues without acting on them
+issue-watch: results will be delivered to QQ session session-smoke-0001
+issue-watch: o/r#2 -> QQ session session-smoke-0001
+PASS  a prompt reached the QQ session
+PASS  the prompt is about the new issue
+PASS  the issue already seen on the first run is not repeated
+PASS  no private session was opened
+```
+
+手工验证检测逻辑（真实请求，验证 ETag 第二次返回 304）：
 
 ```bash
-GITHUB_TOKEN=xxx node -e "
+GITHUB_TOKEN=$(gh auth token) node -e "
 import('./poll.js').then(async (m) => {
   const page = await m.fetchIssuePage({ repo: 'cli/cli', token: process.env.GITHUB_TOKEN });
   console.log('拿回', page.issues.length, '条，其中新增', m.selectNewIssues(page.issues, []).length);
+  const again = await m.fetchIssuePage({ repo: 'cli/cli', etag: page.etag, token: process.env.GITHUB_TOKEN });
+  console.log('第二次', again.status, again.notModified);
 });"
 ```
 
 ## 已知限制
 
+- **依赖 qqbot 的私有结构**。会话映射读的是 `~/.dsh-qqbot/model-prefs.json`，没走公开 API（也没得走）。qqbot 换存储格式或挪目录，投递会失效——表现是日志里一直提示「no live QQ session」，不会静默出错。
+- **dsh 重启后要激活一次**。session records 在内存里，重启后得先在 QQ 里说句话，插件才认得到会话。这期间按 `fallbackLocalSession` 处理。
 - **同一仓库可能并发两个会话**，都改同一份代码。`maxConcurrent` 只限制总数，没做按仓库串行。
 - **失败只打日志**，连续拉取失败不会通知你。
 - **issue 正文是不可信输入**。prompt 里已经用分隔标记包住它并声明当作数据，但这只是软约束；真正可靠的做法是配 `approval`，让写文件、跑命令这类动作必须人工确认。

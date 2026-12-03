@@ -19,3 +19,15 @@
         watchComments: true
         watchMentions: true
         maxConcurrent: 2
+
+        # ── 投递 ──────────────────────────────────────────────
+        # 把任务直接塞进「当前活着的 QQ 会话」，答案就出现在 QQ 里。
+        deliverToQQ: true
+        # 没有活着的 QQ 会话时：true 则另开一个私有 dsh 会话干活（第一次装完
+        # 能立刻看到效果）；false 则挂起排队，等你在 QQ 里说一句话再冲刷。
+        fallbackLocalSession: true
+        # 留空 = 自动读 ~/.dsh-qqbot/model-prefs.json 里绑定的那个会话。
+        # 有多个 QQ 对端时填死这个，避免发错人。
+        # qqSessionId: 'session-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'
+        # 多个机器人共用一个 dsh 时按 appId 收窄候选。
+        # qqAppId: '1906601838'
