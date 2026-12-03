@@ -38,6 +38,16 @@ export const DEFAULT_TEMPLATE = `GitHub 新 issue：{{repo}} #{{number}} {{title
 
   喵，{{repo}} 那边开了个 {{number}}「{{title}}」——<一句话说清是什么问题>，季叶去看看。
 
+认领：先不要读代码，先在 GitHub 上把这个 issue 认到自己名下。
+- 先查状态：gh issue view {{number}} -R {{repo}} --json state,assignees
+- 已经关闭：只汇报状态，不要认领、也不要分析代码。
+- assignee 是别人：只汇报"已被认领"，不要分析代码。
+- assignee 是你：直接开始读代码。
+- 还没有 assignee：先认领。仓库用 /assign 机器人时，执行
+  gh issue comment {{number}} -R {{repo}} --body "/assign"；
+  没有这种机器人时，用一句简短评论说明你接手了。
+- 认领后确认 assignee 是你，再开始读代码。
+
 然后再开始读代码。
 
 用绝对路径读 {{path}} 下的代码。你的当前工作目录可能属于别的项目，不要假设

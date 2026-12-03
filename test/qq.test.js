@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { resolveConfig } from '../index.js';
+import { DEFAULT_TEMPLATE, resolveConfig } from '../index.js';
+import { renderPrompt } from '../poll.js';
 import { readQQPrefs, selectQQSessionIds } from '../qq.js';
 
 const prefs = {
@@ -99,4 +100,20 @@ test('resolveConfig rejects an empty qqSessionId', () => {
     () => resolveConfig({ repos: ['o/r'], workspacePath: '/tmp', qqSessionId: '' }),
     /qqSessionId/,
   );
+});
+
+test('the issue prompt claims on GitHub before reading code', () => {
+  const claim = DEFAULT_TEMPLATE.indexOf('gh issue comment');
+  const read = DEFAULT_TEMPLATE.indexOf('然后再开始读代码');
+  assert.ok(claim > 0, 'the claim step is missing');
+  assert.ok(read > claim, 'reading code must come after claiming');
+
+  const rendered = renderPrompt(
+    DEFAULT_TEMPLATE,
+    'o/r',
+    { number: 7, title: 't', body: 'b' },
+    '/p',
+    'Chinese',
+  );
+  assert.match(rendered, /gh issue comment 7 -R o\/r --body "\/assign"/);
 });
