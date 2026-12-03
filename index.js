@@ -95,6 +95,9 @@ const INTERVAL_LIMITS = {
 /** Parked notifications, so a plugin start before the user touches QQ loses nothing. */
 const PENDING_LIMIT = 20;
 
+/** How many parked items one flush hands to the agent. */
+const FLUSH_BATCH = 5;
+
 /**
  * Validate deployment settings before any timer starts.
  * Fails loudly rather than silently polling nothing.
@@ -154,10 +157,17 @@ export function resolveConfig(config = {}) {
     stateFile: config.stateFile ?? join(homedir(), '.dsh', 'issue-watch-state.json'),
     fetchImpl: config.fetchImpl,
     // Delivery. `deliverToQQ` routes the prompt into the live QQ conversation so
-    // the answer lands where the user reads it; `fallbackLocalSession` keeps the
-    // work happening in a plain dsh session when no QQ peer is awake yet.
+    // the answer lands where the user reads it.
+    //
+    // `fallbackLocalSession` is off by default on purpose. A private session is
+    // not a substitute: it has no QQ identity, so the agent cannot send the
+    // claim message, and it starts from zero context, so it cannot map a prompt
+    // about repository X onto a checkout it has never read. Observed in practice
+    // (session 90f27cde): the private agent burned 18s guessing at directories
+    // and reaching for a qqbot tool it could not use. Items are queued instead,
+    // and the queue is persisted so a reload cannot lose them.
     deliverToQQ: config.deliverToQQ ?? true,
-    fallbackLocalSession: config.fallbackLocalSession ?? true,
+    fallbackLocalSession: config.fallbackLocalSession ?? false,
     qqSessionId: config.qqSessionId,
     qqAppId: config.qqAppId,
     qqPrefsFile: config.qqPrefsFile ?? DEFAULT_PREFS_FILE,
@@ -356,6 +366,48 @@ export function apply(ctx, config = {}) {
   const pending = [];
 
   /**
+   * Mirror the queue into the state file.
+   *
+   * The queue lives in memory, and a hot reload rebuilds this module from
+   * scratch — so without a durable copy every item parked while no QQ peer was
+   * awake evaporates on the next `update` command. Writes go through the same
+   * serialized state queue as the pollers, so they cannot clobber a seen list.
+   */
+  function persistPending() {
+    const snapshot = pending.map((item) => ({ ...item }));
+    return withState((state) => {
+      state.pending = snapshot;
+    }).catch((error) => {
+      logger.warn(`issue-watch: could not persist the pending queue: ${error.message}`);
+    });
+  }
+
+  /**
+   * Pull the durable queue back in before the first poll can drain it.
+   *
+   * Pollers start immediately, so this has to be a promise the drain paths wait
+   * on — otherwise the first round reads an empty array, and a reloaded process
+   * waits a full interval to notice items it already had on disk.
+   */
+  const restored = (async () => {
+    try {
+      const state = await loadState(settings.stateFile);
+      const stored = Array.isArray(state.pending) ? state.pending : [];
+      for (const item of stored) {
+        if (typeof item?.key !== 'string' || typeof item?.prompt !== 'string') continue;
+        if (pending.some((queued) => queued.key === item.key)) continue;
+        pending.push(item);
+      }
+      if (pending.length > PENDING_LIMIT) pending.splice(0, pending.length - PENDING_LIMIT);
+      if (pending.length > 0) {
+        logger.info(`issue-watch: restored ${pending.length} parked item(s) from disk; waiting for a live QQ session`);
+      }
+    } catch (error) {
+      logger.warn(`issue-watch: could not restore the pending queue: ${error.message}`);
+    }
+  })();
+
+  /**
    * The live agent behind a QQ conversation, if there is one.
    *
    * `ctx.agents.get()` only answers for agents registered in this process, and
@@ -378,6 +430,7 @@ export function apply(ctx, config = {}) {
 
   /** Hand a prompt to the QQ conversation, falling back to a private session. */
   async function dispatch(key, prompt, cwd) {
+    await restored;
     const qq = await findQQAgent();
     if (qq !== undefined) {
       qq.agent.followup(userMessage(prompt));
@@ -386,8 +439,9 @@ export function apply(ctx, config = {}) {
     }
 
     if (settings.deliverToQQ && !settings.fallbackLocalSession) {
-      pending.push({ key, prompt });
+      if (!pending.some((item) => item.key === key)) pending.push({ key, prompt });
       if (pending.length > PENDING_LIMIT) pending.shift();
+      void persistPending();
       logger.warn(
         `issue-watch: no live QQ session for ${key}; queued (${pending.length} pending). `
         + 'Send any QQ message to the bot to wake the session; the queue flushes on the next round.',
@@ -400,15 +454,29 @@ export function apply(ctx, config = {}) {
 
   /** Drain notifications parked while no QQ peer was awake. */
   async function flushPending() {
+    await restored;
     if (pending.length === 0) return;
     const qq = await findQQAgent();
     if (qq === undefined) return;
 
-    const items = pending.splice(0, pending.length);
+    // One burst of twenty issues is unreadable in a chat window, and it would
+    // bury the agent under twenty turns at once. Drain in batches; the rest
+    // stays queued for the next round.
+    const items = pending.splice(0, Math.min(FLUSH_BATCH, pending.length));
+    let delivered = 0;
     for (const item of items) {
-      qq.agent.followup(userMessage(item.prompt));
-      logger.info(`issue-watch: queued ${item.key} -> QQ session ${qq.sessionId}`);
+      try {
+        qq.agent.followup(userMessage(item.prompt));
+        delivered += 1;
+        logger.info(`issue-watch: queued ${item.key} -> QQ session ${qq.sessionId}`);
+      } catch (error) {
+        // Put it back at the front so a single failure cannot silently drop it.
+        pending.unshift(item);
+        logger.error(`issue-watch: could not flush ${item.key}: ${error.message}`);
+        break;
+      }
     }
+    if (delivered > 0 || items.length > 0) void persistPending();
   }
 
   /** Poll new issues for every configured repo. */

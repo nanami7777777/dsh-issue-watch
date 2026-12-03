@@ -39,12 +39,19 @@ test('readQQPrefs returns an empty object when the file is absent or corrupt', a
   assert.deepEqual(await readQQPrefs(corrupt), {});
 });
 
-test('resolveConfig defaults to QQ delivery with a local fallback', () => {
+test('resolveConfig defaults to QQ delivery and queues instead of a private session', () => {
   const resolved = resolveConfig({ repos: ['o/r'], workspacePath: '/tmp' });
   assert.equal(resolved.deliverToQQ, true);
-  assert.equal(resolved.fallbackLocalSession, true);
+  // A private session cannot claim the issue or read the checkout, so parking
+  // the item is the correct default; see the note in resolveConfig.
+  assert.equal(resolved.fallbackLocalSession, false);
   assert.equal(resolved.qqSessionId, undefined);
   assert.match(resolved.qqPrefsFile, /\.dsh-qqbot\/model-prefs\.json$/);
+});
+
+test('resolveConfig keeps the private-session opt-in working', () => {
+  const resolved = resolveConfig({ repos: ['o/r'], workspacePath: '/tmp', fallbackLocalSession: true });
+  assert.equal(resolved.fallbackLocalSession, true);
 });
 
 test('resolveConfig accepts a per-repo checkout', () => {

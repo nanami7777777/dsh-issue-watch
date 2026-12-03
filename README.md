@@ -20,7 +20,7 @@ ctx.agents.get(<qqSessionId>)   ← 从 ~/.dsh-qqbot/model-prefs.json 拿到
         └─ qqbot 出站路由认得出这个 session，答案直接发到 QQ
 ```
 
-拿不到活的 QQ 会话时（dsh 刚重启、你还没发过消息），退化成一个私有 dsh 会话继续干活，或者挂起排队等 QQ 醒来——由 `fallbackLocalSession` 决定。
+拿不到活的 QQ 会话时（dsh 刚重启、你还没发过消息），条目默认挂起排队、落盘等 QQ 醒来再补投。`fallbackLocalSession: true` 可以改成另开一个私有 dsh 会话，但那条路基本没用——私有会话没有 QQ 身份，认领消息发不出去；也没有对话上下文，拿到一句"仓库 X 有新 issue"不知道 X 在哪。实测里它只会花十几秒瞎猜目录。默认关掉是有意的。
 
 首次见到某个仓库/收件箱时，只登记现有条目、不动作，否则一装上去就是几十个会话。
 
@@ -115,7 +115,7 @@ repos:
 | `watchMentions` | true | 同上，@我 这条最不稳，出问题可以单独关 |
 | `maxConcurrent` | 2 | 1–10，同时跑的私有会话数上限 |
 | `deliverToQQ` | true | 投递到活着的 QQ 会话 |
-| `fallbackLocalSession` | true | 没有 QQ 会话时另开私有会话；`false` 改为排队等 QQ |
+| `fallbackLocalSession` | false | 没有 QQ 会话时默认排队等 QQ（落盘、不丢）；`true` 改为另开私有会话 |
 | `replyLanguage` | `中文` | 回复用什么语言 |
 | `approvalPolicy` | `never` | `never` = 无人值守，提前告诉模型别请求提权；`ask` = 有人盯着时用 |
 | `provider` / `model` | 跟随默认模型 | 私有会话用哪个模型。不填就走 `ctx.agentDefaultModel` |
@@ -158,7 +158,8 @@ import('./poll.js').then(async (m) => {
 ## 已知限制
 
 - **依赖 qqbot 的私有结构**。会话映射读的是 `~/.dsh-qqbot/model-prefs.json`，没走公开 API（也没得走）。qqbot 换存储格式或挪目录，投递会失效——表现是日志里一直提示「no live QQ session」，不会静默出错。
-- **dsh 重启 / 插件热重载后要激活一次**。session records 在内存里，`ctx.agents.get()` 只认活着的 agent。改配置触发的热重载会把 qqbot 挂的 agent 一起卸掉，于是投递退回私有会话。**在 QQ 里随便说一句话就会恢复**（qqbot 会 resume 那个会话，插件下一轮就能认到）。这是任何配置改动后都要付的一次成本。
+- **dsh 重启 / 插件热重载后要激活一次**。session records 在内存里，`ctx.agents.get()` 只认活着的 agent。改配置触发的热重载会把 qqbot 挂的 agent 一起卸掉，于是在那期间到达的条目找不到收件人。**在 QQ 里随便说一句话就会恢复**（qqbot 会 resume 那个会话，插件下一轮就能认到）。
+  这期间到达的条目不会丢：它们进排队区并落到 `~/.dsh/issue-watch-state.json` 的 `pending` 字段，重载后由新实例读回，QQ 会话一醒来就补投（每轮最多补 5 条，免得一次刷屏）。所以"热重载"的代价只是延迟，不是丢失。
 - **同一仓库可能并发两个会话**，都改同一份代码。`maxConcurrent` 只限制总数，没做按仓库串行。
 - **单页上限会漏条目**。评论和 issue 都只取最新一页（评论 `per_page=100`，issue 30 条）。如果两次轮询之间新增超过一页，最早那几条既不会被记录也不会投递。高频仓库（比如 agentscope）实际可能触发。修法是翻页补齐，或在检测到"整页都是新的"时告警——目前没做。
 - **失败只打日志**，连续拉取失败不会通知你。
