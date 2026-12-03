@@ -33,7 +33,7 @@ export const DEFAULT_TEMPLATE = `GitHub 新 issue：{{repo}} #{{number}} {{title
 口气，别写成通知公文。这条消息必须带齐三样：① 哪个项目 ② 哪个 issue（编号 +
 标题）③ 问题大致是什么（一两句，从下面正文概括即可，不必先读代码）。
 
-  喵，{{repo}} 那边开了个 {{number}}「{{title}}」——<一句话说清是什么问题>，铃去看看。
+  喵，{{repo}} 那边开了个 {{number}}「{{title}}」——<一句话说清是什么问题>，季叶去看看。
 
 然后再开始读代码。
 
