@@ -113,8 +113,18 @@ export function resolveConfig(config = {}) {
     qqSessionId: config.qqSessionId,
     qqAppId: config.qqAppId,
     qqPrefsFile: config.qqPrefsFile ?? DEFAULT_PREFS_FILE,
+    // Private-session model. Omitted = follow the dsh default model.
+    provider: config.provider,
+    model: config.model,
+    // Nobody is watching an unattended session, so an "ask" policy just fails
+    // closed one step later. "never" tells the model up front not to request
+    // escalation. Neither policy auto-approves anything.
+    approvalPolicy: config.approvalPolicy ?? 'never',
   };
 
+  if (!['ask', 'never'].includes(resolved.approvalPolicy)) {
+    throw new Error('issue-watch: approvalPolicy must be "ask" or "never".');
+  }
   if (resolved.qqSessionId !== undefined
     && (typeof resolved.qqSessionId !== 'string' || resolved.qqSessionId.length === 0)) {
     throw new Error('issue-watch: qqSessionId, when set, must be a non-empty session id.');
@@ -223,13 +233,54 @@ export function apply(ctx, config = {}) {
     return next;
   }
 
+  /**
+   * Which model the agent should run on.
+   *
+   * `ctx.agents.create()` has no provider/model of its own: without one the very
+   * first turn dies with "has no provider/model". Desktop sessions get theirs
+   * from a recorded selection, which a programmatic create never has, so the
+   * default model service is the right source. qqbot does the equivalent with
+   * its own model resolver.
+   */
+  function agentOptions() {
+    if (settings.provider !== undefined && settings.model !== undefined) {
+      return { provider: settings.provider, model: settings.model };
+    }
+    const fallback = ctx.get('agentDefaultModel');
+    if (fallback === undefined) return undefined;
+    try {
+      return fallback.currentSelection();
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Declare the session's approval stance before the first step reads it. */
+  function applyApprovalPolicy(agent) {
+    if (settings.approvalPolicy === undefined) return;
+    const approval = ctx.get('approval');
+    if (approval === undefined) return;
+    try {
+      approval.setPolicy(agent, settings.approvalPolicy);
+    } catch {
+      // Older host without a switchable policy: the default "ask" still fails
+      // closed rather than escalating, so this is cosmetic.
+    }
+  }
+
   async function startSession(key, prompt) {
+    const options = agentOptions();
+    if (options === undefined) {
+      logger.warn('issue-watch: no default model available; set config.provider/model or a default model in settings.');
+    }
     const handle = await ctx.agents.create({
       // SessionId is a branded string; a uuid is what it carries at runtime.
       sessionId: randomUUID(),
       meta: { cwd: settings.workspacePath },
+      ...(options === undefined ? {} : { agentOptions: options }),
     });
 
+    applyApprovalPolicy(handle.agent);
     handles.set(key, handle);
     running += 1;
 

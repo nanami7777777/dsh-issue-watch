@@ -47,6 +47,18 @@ test('resolveConfig defaults to QQ delivery with a local fallback', () => {
   assert.match(resolved.qqPrefsFile, /\.dsh-qqbot\/model-prefs\.json$/);
 });
 
+test('resolveConfig defaults to an unattended approval stance', () => {
+  const resolved = resolveConfig({ repos: ['o/r'], workspacePath: '/tmp' });
+  assert.equal(resolved.approvalPolicy, 'never');
+});
+
+test('resolveConfig rejects an unknown approval policy', () => {
+  assert.throws(
+    () => resolveConfig({ repos: ['o/r'], workspacePath: '/tmp', approvalPolicy: 'auto' }),
+    /approvalPolicy/,
+  );
+});
+
 test('resolveConfig rejects an empty qqSessionId', () => {
   assert.throws(
     () => resolveConfig({ repos: ['o/r'], workspacePath: '/tmp', qqSessionId: '' }),

@@ -94,6 +94,8 @@ npx -y @deepseek-ai/dsh plugin --profile desktop add /path/to/dsh-issue-watch
 | `maxConcurrent` | 2 | 1–10，同时跑的私有会话数上限 |
 | `deliverToQQ` | true | 投递到活着的 QQ 会话 |
 | `fallbackLocalSession` | true | 没有 QQ 会话时另开私有会话；`false` 改为排队等 QQ |
+| `approvalPolicy` | `never` | `never` = 无人值守，提前告诉模型别请求提权；`ask` = 有人盯着时用 |
+| `provider` / `model` | 跟随默认模型 | 私有会话用哪个模型。不填就走 `ctx.agentDefaultModel` |
 | `qqSessionId` | 自动 | 写死目标会话 id，多个 QQ 对端时用它避免发错人 |
 | `qqAppId` | 自动 | 按 appId 收窄候选，多个机器人共用一个 dsh 时用 |
 | `qqPrefsFile` | `~/.dsh-qqbot/model-prefs.json` | 会话映射文件位置 |
@@ -112,21 +114,11 @@ npx -y @deepseek-ai/dsh plugin --profile desktop add /path/to/dsh-issue-watch
 ## 验证
 
 ```bash
-npm test     # 26 个单测，纯函数，不打网络
-npm run smoke  # 端到端：假 ctx + 假 GitHub，跑两轮，断言任务真的进了 QQ 会话
+npm test       # 28 个单测，纯函数，不打网络
+npm run smoke  # 端到端：假 ctx + 假 GitHub，两个场景各跑两轮
 ```
 
-冒烟脚本的输出：
-
-```
-issue-watch: o/r first run, recorded 1 existing issues without acting on them
-issue-watch: results will be delivered to QQ session session-smoke-0001
-issue-watch: o/r#2 -> QQ session session-smoke-0001
-PASS  a prompt reached the QQ session
-PASS  the prompt is about the new issue
-PASS  the issue already seen on the first run is not repeated
-PASS  no private session was opened
-```
+冒烟脚本验证两条路：有活的 QQ 会话时投递过去，没有时另开私有会话——后者会顺带断言 `agentOptions` 里带上了模型（不带的话会话第一轮就报 `has no provider/model`），以及审批策略已经设成 `never`。
 
 手工验证检测逻辑（真实请求，验证 ETag 第二次返回 304）：
 
