@@ -115,10 +115,10 @@ npx -y @deepseek-ai/dsh plugin --profile desktop add /path/to/dsh-issue-watch
 
 ```bash
 npm test       # 28 个单测，纯函数，不打网络
-npm run smoke  # 端到端：假 ctx + 假 GitHub，两个场景各跑两轮
+npm run smoke  # 端到端：假 ctx + 假 GitHub，三个场景，12 项断言
 ```
 
-冒烟脚本验证两条路：有活的 QQ 会话时投递过去，没有时另开私有会话——后者会顺带断言 `agentOptions` 里带上了模型（不带的话会话第一轮就报 `has no provider/model`），以及审批策略已经设成 `never`。
+冒烟脚本跑三个场景：有活的 QQ 会话时投递过去；没有时另开私有会话（顺带断言 `agentOptions` 带了模型、审批策略是 `never`）；以及并发占满时**跳过的条目不能进 `seen`**——否则会被永久丢弃。
 
 手工验证检测逻辑（真实请求，验证 ETag 第二次返回 304）：
 
@@ -136,6 +136,7 @@ import('./poll.js').then(async (m) => {
 
 - **依赖 qqbot 的私有结构**。会话映射读的是 `~/.dsh-qqbot/model-prefs.json`，没走公开 API（也没得走）。qqbot 换存储格式或挪目录，投递会失效——表现是日志里一直提示「no live QQ session」，不会静默出错。
 - **dsh 重启后要激活一次**。session records 在内存里，重启后得先在 QQ 里说句话，插件才认得到会话。这期间按 `fallbackLocalSession` 处理。
+- **多个仓库共用一个 cwd**。`repos` 是数组但 `workspacePath` 只有一个，所有私有会话都在同一个目录里干活。
 - **同一仓库可能并发两个会话**，都改同一份代码。`maxConcurrent` 只限制总数，没做按仓库串行。
 - **失败只打日志**，连续拉取失败不会通知你。
 - **issue 正文是不可信输入**。prompt 里已经用分隔标记包住它并声明当作数据，但这只是软约束；真正可靠的做法是配 `approval`，让写文件、跑命令这类动作必须人工确认。

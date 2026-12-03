@@ -12,7 +12,7 @@
  *
  *   node scripts/smoke.mjs
  */
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apply } from '../index.js';
@@ -37,7 +37,7 @@ const log = {
  * Run one scenario for two poll rounds and report what happened.
  * @param {{ liveQQ: boolean }} options
  */
-async function scenario({ liveQQ }) {
+async function scenario({ liveQQ, maxConcurrent = 2, jam = false, issuesPerRound = [1] }) {
   const dir = await mkdtemp(join(tmpdir(), 'issue-watch-smoke-'));
   const prefsFile = join(dir, 'model-prefs.json');
   if (liveQQ) {
@@ -74,7 +74,8 @@ async function scenario({ liveQQ }) {
       create: async (options) => {
         const agent = {
           followup: (msg) => delivered.push(msg),
-          whenIdle: async () => {},
+          // A jammed agent never goes idle, so the concurrency cap stays full.
+          whenIdle: jam ? () => new Promise(() => {}) : async () => {},
         };
         created.push({ options, agent });
         return { agent, dispose: async () => {} };
@@ -91,7 +92,9 @@ async function scenario({ liveQQ }) {
       return { status: 304, ok: true, headers: { get: () => null }, json: async () => [] };
     }
     issueCalls += 1;
-    const rows = issueCalls === 1 ? [] : [issue(1, 'brand new')];
+    const rows = issueCalls === 1
+      ? []
+      : issuesPerRound.map((n) => issue(n, n === 1 ? 'brand new' : 'second'));
     return {
       status: 200,
       ok: true,
@@ -108,16 +111,18 @@ async function scenario({ liveQQ }) {
     issueIntervalSeconds: 3,
     watchComments: false,
     watchMentions: false,
+    maxConcurrent,
     fetchImpl,
     token: 'smoke-token',
   });
 
   await new Promise((resolve) => setTimeout(resolve, 7000));
   for (const dispose of disposers) dispose();
+  const state = JSON.parse(await readFile(join(dir, 'state.json'), 'utf8').catch(() => '{"repos":{}}'));
   await rm(dir, { recursive: true, force: true });
 
   const text = delivered.map((msg) => msg.content.map((part) => part.text).join('')).join('\n');
-  return { delivered, created, text, approvalCalls };
+  return { delivered, created, text, approvalCalls, state };
 }
 
 let failed = 0;
@@ -143,6 +148,18 @@ console.log('scenario 2: no live QQ session, fall back to a private one');
   check('the private session runs in the checkout', created[0]?.options.meta.cwd !== undefined);
   check('the prompt reached the private session', text.includes('#1') && text.includes('brand new'));
   check('the session was told not to ask for approval', approvalCalls.length === 1 && approvalCalls[0] === 'never');
+}
+
+console.log('scenario 3: two issues arrive while the only session slot is busy');
+{
+  // No QQ peer, so delivery has to open private sessions and the cap applies.
+  const { created, state } = await scenario({
+    liveQQ: false, maxConcurrent: 1, jam: true, issuesPerRound: [1, 2],
+  });
+  const seen = state.repos['o/r']?.issue?.seen ?? [];
+  check('only one session was opened', created.length === 1);
+  check('the picked-up issue is recorded', seen.includes(1));
+  check('the skipped issue stays unseen so a later round retries it', !seen.includes(2));
 }
 
 process.exit(failed === 0 ? 0 : 1);

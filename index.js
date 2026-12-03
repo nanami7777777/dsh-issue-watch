@@ -385,10 +385,15 @@ export function apply(ctx, config = {}) {
         // first issue. `primed` records that the baseline was taken.
         const isFirstRun = previous.primed !== true && previous.etag === undefined;
 
+        // Only numbers actually handed to an agent may enter `seen`. Marking a
+        // skipped item seen would drop it forever the moment the concurrency
+        // cap is hit, which is exactly when a burst arrives.
+        const handled = [];
         for (const issue of fresh) {
           if (isFirstRun || full()) break;
           try {
             await dispatch(`${repo}#${issue.number}`, renderPrompt(settings.promptTemplate, repo, issue));
+            handled.push(issue.number);
           } catch (error) {
             logger.error(`issue-watch: could not deliver ${repo}#${issue.number}: ${error.message}`);
           }
@@ -400,7 +405,11 @@ export function apply(ctx, config = {}) {
 
         state.repos[repo] = {
           ...stored,
-          issue: { etag: page.etag, primed: true, seen: mergeSeen(fresh.map((issue) => issue.number), previous.seen) },
+          issue: {
+            etag: page.etag,
+            primed: true,
+            seen: mergeSeen(isFirstRun ? fresh.map((issue) => issue.number) : handled, previous.seen),
+          },
         };
       }
     });
@@ -432,10 +441,12 @@ export function apply(ctx, config = {}) {
         // first issue. `primed` records that the baseline was taken.
         const isFirstRun = previous.primed !== true && previous.etag === undefined;
 
+        const handled = [];
         for (const comment of fresh) {
           if (isFirstRun || full()) break;
           try {
             await dispatch(`${repo}/comment-${comment.id}`, renderCommentPrompt(settings.commentTemplate, repo, comment));
+            handled.push(comment.id);
           } catch (error) {
             logger.error(`issue-watch: could not deliver comment ${comment.id}: ${error.message}`);
           }
@@ -447,7 +458,11 @@ export function apply(ctx, config = {}) {
 
         state.repos[repo] = {
           ...stored,
-          comment: { etag: page.etag, primed: true, seen: mergeSeen(fresh.map((comment) => comment.id), previous.seen) },
+          comment: {
+            etag: page.etag,
+            primed: true,
+            seen: mergeSeen(isFirstRun ? fresh.map((comment) => comment.id) : handled, previous.seen),
+          },
         };
       }
     });
@@ -477,10 +492,12 @@ export function apply(ctx, config = {}) {
         // first issue. `primed` records that the baseline was taken.
         const isFirstRun = previous.primed !== true && previous.etag === undefined;
 
+      const handled = [];
       for (const notification of fresh) {
         if (isFirstRun || full()) break;
         try {
           await dispatch(`mention-${notification.id}`, renderMentionPrompt(settings.mentionTemplate, notification));
+          handled.push(notification.id);
         } catch (error) {
           logger.error(`issue-watch: could not deliver mention ${notification.id}: ${error.message}`);
         }
@@ -493,7 +510,7 @@ export function apply(ctx, config = {}) {
       state.mentions = {
         etag: page.etag,
         primed: true,
-        seen: mergeSeen(fresh.map((notification) => notification.id), previous.seen),
+        seen: mergeSeen(isFirstRun ? fresh.map((notification) => notification.id) : handled, previous.seen),
       };
     });
   }
