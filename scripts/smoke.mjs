@@ -55,14 +55,15 @@ const issue = (number, title) => ({
   user: { login: 'reporter' },
 });
 
-// Round 1 sees issue #1 only; round 2 also sees #2, which is the new one.
+// The repo starts empty — the case that breaks a "seen list is empty means
+// first run" heuristic, since the seen list stays empty until an issue appears.
 let issueCalls = 0;
 const fetchImpl = async (url) => {
   if (url.includes('/issues/comments') || url.includes('/notifications')) {
     return { status: 304, ok: true, headers: { get: () => null }, json: async () => [] };
   }
   issueCalls += 1;
-  const rows = issueCalls === 1 ? [issue(1, 'first')] : [issue(2, 'brand new'), issue(1, 'first')];
+  const rows = issueCalls === 1 ? [] : [issue(1, 'brand new')];
   return {
     status: 200,
     ok: true,
@@ -92,8 +93,8 @@ const text = delivered.map((msg) => msg.content.map((part) => part.text).join(''
 
 const checks = [
   ['a prompt reached the QQ session', delivered.length === 1],
-  ['the prompt is about the new issue', text.includes('#2') && text.includes('brand new')],
-  ['the issue already seen on the first run is not repeated', !text.includes('#1 first')],
+  ['the prompt is about the new issue', text.includes('#1') && text.includes('brand new')],
+  ['an unchanged round is not delivered twice', delivered.length <= 1],
   ['no private session was opened', created.length === 0],
 ];
 

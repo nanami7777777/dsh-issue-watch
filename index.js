@@ -329,7 +329,10 @@ export function apply(ctx, config = {}) {
         if (page.notModified) continue;
 
         const fresh = selectNewIssues(page.issues, previous.seen);
-        const isFirstRun = previous.seen.length === 0;
+        // A repo with no issues yet has an empty seen list forever, so "seen is
+        // empty" would treat every round as the first and swallow the very
+        // first issue. `primed` records that the baseline was taken.
+        const isFirstRun = previous.primed !== true && previous.etag === undefined;
 
         for (const issue of fresh) {
           if (isFirstRun || full()) break;
@@ -346,7 +349,7 @@ export function apply(ctx, config = {}) {
 
         state.repos[repo] = {
           ...stored,
-          issue: { etag: page.etag, seen: mergeSeen(fresh.map((issue) => issue.number), previous.seen) },
+          issue: { etag: page.etag, primed: true, seen: mergeSeen(fresh.map((issue) => issue.number), previous.seen) },
         };
       }
     });
@@ -373,7 +376,10 @@ export function apply(ctx, config = {}) {
         if (page.notModified) continue;
 
         const fresh = selectNewComments(page.comments, previous.seen);
-        const isFirstRun = previous.seen.length === 0;
+        // A repo with no issues yet has an empty seen list forever, so "seen is
+        // empty" would treat every round as the first and swallow the very
+        // first issue. `primed` records that the baseline was taken.
+        const isFirstRun = previous.primed !== true && previous.etag === undefined;
 
         for (const comment of fresh) {
           if (isFirstRun || full()) break;
@@ -390,7 +396,7 @@ export function apply(ctx, config = {}) {
 
         state.repos[repo] = {
           ...stored,
-          comment: { etag: page.etag, seen: mergeSeen(fresh.map((comment) => comment.id), previous.seen) },
+          comment: { etag: page.etag, primed: true, seen: mergeSeen(fresh.map((comment) => comment.id), previous.seen) },
         };
       }
     });
@@ -415,7 +421,10 @@ export function apply(ctx, config = {}) {
       if (page.notModified) return;
 
       const fresh = selectNewMentions(page.mentions, previous.seen);
-      const isFirstRun = previous.seen.length === 0;
+      // A repo with no issues yet has an empty seen list forever, so "seen is
+        // empty" would treat every round as the first and swallow the very
+        // first issue. `primed` records that the baseline was taken.
+        const isFirstRun = previous.primed !== true && previous.etag === undefined;
 
       for (const notification of fresh) {
         if (isFirstRun || full()) break;
@@ -432,6 +441,7 @@ export function apply(ctx, config = {}) {
 
       state.mentions = {
         etag: page.etag,
+        primed: true,
         seen: mergeSeen(fresh.map((notification) => notification.id), previous.seen),
       };
     });
