@@ -92,6 +92,25 @@ test('renderPrompt says so when there is no checkout', () => {
   assert.equal(text, 'path=(not checked out locally)');
 });
 
+test('renderCommentPrompt reads the issue number out of issue_url', () => {
+  const comment = {
+    id: 1,
+    issue_url: 'https://api.github.com/repos/o/r/issues/1835',
+    html_url: 'https://github.com/o/r/issues/1835#issuecomment-1',
+    body: 'hi',
+    user: { login: 'u' },
+  };
+  assert.equal(renderCommentPrompt('{{repo}}#{{number}}', 'o/r', comment), 'o/r#1835');
+});
+
+test('renderPrompt carries the reply language', () => {
+  assert.equal(renderPrompt('lang={{language}}', 'o/r', row(1), '/p', 'Chinese'), 'lang=Chinese');
+});
+
+test('renderPrompt falls back when no language is configured', () => {
+  assert.match(renderPrompt('lang={{language}}', 'o/r', row(1)), /the language of the issue/);
+});
+
 test('resolveConfig rejects an empty repo list', () => {
   assert.throws(() => resolveConfig({ workspacePath: '/tmp' }), /repos/);
 });

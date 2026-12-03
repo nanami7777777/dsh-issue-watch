@@ -98,10 +98,11 @@ function fill(template, values) {
  * @param {string} repo
  * @param {object} issue
  */
-export function renderPrompt(template, repo, issue, localPath) {
+export function renderPrompt(template, repo, issue, localPath, language) {
   return fill(template, {
     repo,
     path: localPath ?? '(not checked out locally)',
+    language: language ?? 'the language of the issue',
     number: String(issue.number),
     title: issue.title ?? '',
     url: issue.html_url ?? '',
@@ -110,12 +111,19 @@ export function renderPrompt(template, repo, issue, localPath) {
   });
 }
 
-/** @param {string} template @param {string} repo @param {object} comment */
-export function renderCommentPrompt(template, repo, comment, localPath) {
+/**
+ * Repository-wide comments carry `issue_url`, not an issue number, so the number
+ * has to be read back out of the URL.
+ *
+ * @param {string} template @param {string} repo @param {object} comment
+ */
+export function renderCommentPrompt(template, repo, comment, localPath, language) {
+  const fromUrl = String(comment.issue_url ?? '').match(/\/issues\/(\d+)\b/);
   return fill(template, {
     repo,
     path: localPath ?? '(not checked out locally)',
-    number: String(comment.issueNumber ?? ''),
+    language: language ?? 'the language of the issue',
+    number: String(comment.issueNumber ?? fromUrl?.[1] ?? ''),
     title: comment.issueTitle ?? '',
     url: comment.html_url ?? '',
     author: comment.user?.login ?? 'unknown',
@@ -124,10 +132,11 @@ export function renderCommentPrompt(template, repo, comment, localPath) {
 }
 
 /** @param {string} template @param {object} notification */
-export function renderMentionPrompt(template, notification, localPath) {
+export function renderMentionPrompt(template, notification, localPath, language) {
   return fill(template, {
     repo: notification.repository?.full_name ?? '',
     path: localPath ?? '(not checked out locally)',
+    language: language ?? 'the language of the issue',
     title: notification.subject?.title ?? '',
     url: notification.subject?.url ?? '',
     author: notification.subject?.latest_comment_url ?? '',
