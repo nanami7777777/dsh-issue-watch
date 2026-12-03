@@ -116,7 +116,7 @@ repos:
 | `maxConcurrent` | 2 | 1–10，同时跑的私有会话数上限 |
 | `deliverToQQ` | true | 投递到活着的 QQ 会话 |
 | `fallbackLocalSession` | true | 没有 QQ 会话时另开私有会话；`false` 改为排队等 QQ |
-| `replyLanguage` | `Chinese` | 回复用什么语言；被监控项目正文多为英文，但看 QQ 的是你 |
+| `replyLanguage` | `中文` | 回复用什么语言 |
 | `approvalPolicy` | `never` | `never` = 无人值守，提前告诉模型别请求提权；`ask` = 有人盯着时用 |
 | `provider` / `model` | 跟随默认模型 | 私有会话用哪个模型。不填就走 `ctx.agentDefaultModel` |
 | `qqSessionId` | 自动 | 写死目标会话 id，多个 QQ 对端时用它避免发错人 |
@@ -124,9 +124,9 @@ repos:
 | `qqPrefsFile` | `~/.dsh-qqbot/model-prefs.json` | 会话映射文件位置 |
 | `token` | 见下 | GitHub token |
 | `stateFile` | `~/.dsh/issue-watch-state.json` | ETag 和已见编号 |
-| `promptTemplate` | 内置 | issue，支持 `{{repo}} {{number}} {{title}} {{url}} {{author}} {{body}}` |
-| `commentTemplate` | 内置 | 评论，同上 |
-| `mentionTemplate` | 内置 | @我，支持 `{{repo}} {{body}}`（body 是 subject 标题） |
+| `promptTemplate` | 内置（中文） | issue，支持 `{{repo}} {{number}} {{title}} {{url}} {{author}} {{body}}` |
+| `commentTemplate` | 内置（中文） | 评论，同上 |
+| `mentionTemplate` | 内置（中文） | @我，支持 `{{repo}} {{body}}`（body 是 subject 标题） |
 
 `token` 的取用顺序：`config.token` → `$GITHUB_TOKEN` → `$GH_TOKEN` → `gh auth token`。
 
