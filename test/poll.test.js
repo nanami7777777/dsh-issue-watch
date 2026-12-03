@@ -82,6 +82,16 @@ test('renderPrompt marks an empty body instead of leaving a blank block', () => 
   assert.match(renderPrompt('{{body}}', 'o/r', row(1, { body: '   ' })), /\(empty\)/);
 });
 
+test('renderPrompt names the local checkout so cwd does not matter', () => {
+  const text = renderPrompt('read {{path}} for {{repo}}', 'o/r', row(7), '/repos/r');
+  assert.equal(text, 'read /repos/r for o/r');
+});
+
+test('renderPrompt says so when there is no checkout', () => {
+  const text = renderPrompt('path={{path}}', 'o/r', row(7));
+  assert.equal(text, 'path=(not checked out locally)');
+});
+
 test('resolveConfig rejects an empty repo list', () => {
   assert.throws(() => resolveConfig({ workspacePath: '/tmp' }), /repos/);
 });

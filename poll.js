@@ -98,9 +98,10 @@ function fill(template, values) {
  * @param {string} repo
  * @param {object} issue
  */
-export function renderPrompt(template, repo, issue) {
+export function renderPrompt(template, repo, issue, localPath) {
   return fill(template, {
     repo,
+    path: localPath ?? '(not checked out locally)',
     number: String(issue.number),
     title: issue.title ?? '',
     url: issue.html_url ?? '',
@@ -110,9 +111,10 @@ export function renderPrompt(template, repo, issue) {
 }
 
 /** @param {string} template @param {string} repo @param {object} comment */
-export function renderCommentPrompt(template, repo, comment) {
+export function renderCommentPrompt(template, repo, comment, localPath) {
   return fill(template, {
     repo,
+    path: localPath ?? '(not checked out locally)',
     number: String(comment.issueNumber ?? ''),
     title: comment.issueTitle ?? '',
     url: comment.html_url ?? '',
@@ -122,9 +124,10 @@ export function renderCommentPrompt(template, repo, comment) {
 }
 
 /** @param {string} template @param {object} notification */
-export function renderMentionPrompt(template, notification) {
+export function renderMentionPrompt(template, notification, localPath) {
   return fill(template, {
     repo: notification.repository?.full_name ?? '',
+    path: localPath ?? '(not checked out locally)',
     title: notification.subject?.title ?? '',
     url: notification.subject?.url ?? '',
     author: notification.subject?.latest_comment_url ?? '',

@@ -28,6 +28,22 @@ ctx.agents.get(<qqSessionId>)   ← 从 ~/.dsh-qqbot/model-prefs.json 拿到
 
 别调到 3 秒以下：除了触发 GitHub 的 secondary rate limit，也拿不到收益——issue 从创建到能被 API 查到本身就有几秒延迟。
 
+## cwd 只锁写，不锁读
+
+macOS 上的沙箱 profile 是这一组规则（`dsh-sandbox-local/src/profiles.ts`）：
+
+```
+(allow default)                              ← 读：全盘放行
+(deny file-write*)                           ← 写：默认拒绝
+(allow file-write* (subpath <session cwd>))  ← 写：只放行 cwd
+```
+
+所以 **agent 能不能读某个仓库，跟 cwd 无关**，绝对路径就能读；cwd 决定的是"能往哪儿写"。fs 工具和 bash 走的是同一套策略（`dsh-fs-sandbox` 只在 write 路径上做 containment）。
+
+这也是默认 prompt 里带 `Local checkout: {{path}}` 的原因：不写这一行，agent 会以为代码在当前目录，然后花二十几步 `cd` 到各种不存在的目录里找。
+
+推论：投递到哪个会话都不影响"能不能看代码"，只影响"能不能动手改"。需要改代码的任务，得让它跑在 cwd 等于那个仓库的私有会话里。
+
 ## 结果怎么进 QQ
 
 qqbot 的出站路由只有一条判据（`lib/transport/outbound.js`）：
