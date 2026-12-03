@@ -17,6 +17,8 @@ import {
   selectNewComments,
   selectNewIssues,
   selectNewMentions,
+  isTransientError,
+  withRetry,
 } from '../poll.js';
 import { resolveConfig } from '../index.js';
 
@@ -302,4 +304,61 @@ test('fetchReviewCommentPage hits the review-comment feed', async () => {
   const page = await fetchReviewCommentPage({ repo: 'o/r', fetchImpl });
   assert.match(requested, /\/repos\/o\/r\/pulls\/comments\?sort=created/);
   assert.equal(page.comments.length, 1);
+});
+
+test('isTransientError retries 5xx and timeouts, not 4xx', () => {
+  assert.equal(isTransientError(Object.assign(new Error('boom'), { status: 503 })), true);
+  assert.equal(isTransientError(Object.assign(new Error('nope'), { status: 403 })), false);
+  assert.equal(isTransientError(Object.assign(new Error('nope'), { status: 404 })), false);
+  assert.equal(isTransientError(Object.assign(new Error('timeout'), { name: 'TimeoutError' })), true);
+  assert.equal(isTransientError(Object.assign(new Error('reset'), { code: 'ECONNRESET' })), true);
+});
+
+test('withRetry retries a transient failure and returns the next result', async () => {
+  let calls = 0;
+  const result = await withRetry(async () => {
+    calls += 1;
+    if (calls === 1) throw Object.assign(new Error('bad gateway'), { status: 502 });
+    return 'ok';
+  }, { delayMs: 0 });
+
+  assert.equal(result, 'ok');
+  assert.equal(calls, 2);
+});
+
+test('withRetry does not retry a permanent failure', async () => {
+  let calls = 0;
+  await assert.rejects(
+    withRetry(async () => {
+      calls += 1;
+      throw Object.assign(new Error('forbidden'), { status: 403 });
+    }, { delayMs: 0 }),
+    /forbidden/,
+  );
+  assert.equal(calls, 1);
+});
+
+test('withRetry stops after the attempt budget', async () => {
+  let calls = 0;
+  await assert.rejects(
+    withRetry(async () => {
+      calls += 1;
+      throw Object.assign(new Error('still down'), { status: 500 });
+    }, { attempts: 3, delayMs: 0 }),
+    /still down/,
+  );
+  assert.equal(calls, 3);
+});
+
+test('withRetry gives each attempt a fresh timeout signal', async () => {
+  const signals = [];
+  await withRetry(async (signal) => {
+    signals.push(signal);
+    if (signals.length === 1) throw Object.assign(new Error('timeout'), { name: 'TimeoutError' });
+    return 'ok';
+  }, { delayMs: 0 });
+
+  assert.equal(signals.length, 2);
+  assert.notEqual(signals[0], signals[1]);
+  assert.equal(signals[1].aborted, false);
 });

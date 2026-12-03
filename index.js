@@ -18,6 +18,7 @@ import {
   selectNewComments,
   selectNewIssues,
   selectNewMentions,
+  withRetry,
 } from './poll.js';
 import { DEFAULT_PREFS_FILE, readQQPrefs, selectQQSessionIds } from './qq.js';
 
@@ -541,7 +542,6 @@ export function apply(ctx, config = {}) {
 
   /** Poll new issues for every configured repo. */
   async function pollIssues() {
-    const signal = AbortSignal.timeout(20000);
     await flushPending();
     await withState(async (state) => {
       for (const repo of settings.repos) {
@@ -560,7 +560,10 @@ export function apply(ctx, config = {}) {
 
         let page;
         try {
-          page = await fetchIssuePage({ repo, etag: previous.etag, token: await authToken(), signal, fetchImpl: settings.fetchImpl });
+          page = await withRetry(async (signal) => {
+            const token = await authToken();
+            return fetchIssuePage({ repo, etag: previous.etag, token, signal, fetchImpl: settings.fetchImpl });
+          });
         } catch (error) {
           logger.error(`issue-watch: issues ${repo} failed: ${error.message}`);
           continue;
@@ -622,14 +625,13 @@ export function apply(ctx, config = {}) {
    * former.
    */
   async function pollComments() {
-    const signal = AbortSignal.timeout(20000);
     await flushPending();
     await withState(async (state) => {
       for (const repo of settings.repos) {
         if (full()) return;
 
         const stored = state.repos[repo] ?? {};
-        const mine = await mineItemNumbers(repo, stored.mine, signal);
+        const mine = await mineItemNumbers(repo, stored.mine);
         const next = { ...stored };
 
         if (mine) next.mine = mine;
@@ -641,12 +643,12 @@ export function apply(ctx, config = {}) {
             // The prefix keeps ids unique across the two feeds: they are
             // separate namespaces and a bare id could collide.
             dispatchId: (comment) => `${repo}/comment-${comment.id}`,
-            load: (etag) => fetchCommentPage({ repo, etag, token, signal, fetchImpl: settings.fetchImpl }),
+            load: (etag) => withRetry((signal) => fetchCommentPage({ repo, etag, token, signal, fetchImpl: settings.fetchImpl })),
           },
           {
             key: 'review',
             dispatchId: (comment) => `${repo}/review-${comment.id}`,
-            load: (etag) => fetchReviewCommentPage({ repo, etag, token, signal, fetchImpl: settings.fetchImpl }),
+            load: (etag) => withRetry((signal) => fetchReviewCommentPage({ repo, etag, token, signal, fetchImpl: settings.fetchImpl })),
           },
         ];
 
@@ -717,18 +719,21 @@ export function apply(ctx, config = {}) {
    * last known set is kept: an empty one would look like "you have no open
    * items" and silently stop delivering.
    */
-  async function mineItemNumbers(repo, previous, signal) {
+  async function mineItemNumbers(repo, previous) {
     if (settings.commentScope !== 'mine') return null;
 
     const numbers = Array.isArray(previous?.numbers) ? previous.numbers : [];
     try {
-      const page = await fetchMyItemsPage({
-        repo,
-        login: settings.githubLogin,
-        etag: previous?.etag,
-        token: await authToken(),
-        signal,
-        fetchImpl: settings.fetchImpl,
+      const page = await withRetry(async (signal) => {
+        const token = await authToken();
+        return fetchMyItemsPage({
+          repo,
+          login: settings.githubLogin,
+          etag: previous?.etag,
+          token,
+          signal,
+          fetchImpl: settings.fetchImpl,
+        });
       });
       if (page.notModified) return { etag: page.etag, numbers };
       return { etag: page.etag, numbers: page.items.map((row) => row.number) };
@@ -740,7 +745,6 @@ export function apply(ctx, config = {}) {
 
   /** Poll the notification inbox for mentions. */
   async function pollMentions() {
-    const signal = AbortSignal.timeout(20000);
     await flushPending();
     await withState(async (state) => {
       if (full()) return;
@@ -749,7 +753,10 @@ export function apply(ctx, config = {}) {
 
       let page;
       try {
-        page = await fetchMentionPage({ etag: previous.etag, token: await authToken(), signal, fetchImpl: settings.fetchImpl });
+        page = await withRetry(async (signal) => {
+          const token = await authToken();
+          return fetchMentionPage({ etag: previous.etag, token, signal, fetchImpl: settings.fetchImpl });
+        });
       } catch (error) {
         logger.error(`issue-watch: mentions failed: ${error.message}`);
         return;
