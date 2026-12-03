@@ -4,28 +4,51 @@ const PER_PAGE = 30;
 const API_ROOT = 'https://api.github.com';
 
 /**
- * Drop pull requests and anything already seen.
+ * Drop pull requests and anything already seen (or older than the feed's floor).
  *
  * The issues endpoint returns PRs as issues: a live sample of `cli/cli` returned
  * 30 rows of which 5 were PRs. Numbers are compared, not timestamps, because the
- * API offers no "created since" filter (`since` filters on updated_at).
+ * API offers no "created since" filter (`since` filters on updated_at) —
+ * `createdAfter` below is a local floor, not a server-side one.
  *
  * @param {object[]} raw rows straight from the API
  * @param {Iterable<number>} seen issue numbers already handled
+ * @param {string} [createdAfter] ISO-8601 UTC floor; anything created at or
+ *   before it predates this feed and is ignored. Rows without `created_at`
+ *   cannot be proven newer, so they are dropped when a floor is set.
  * @returns {object[]} issues that still need work, newest first
  */
-export function selectNewIssues(raw, seen) {
+export function selectNewIssues(raw, seen, createdAfter) {
   const handled = new Set(seen);
-  return raw.filter((row) => row.pull_request === undefined && !handled.has(row.number));
-}
-
-/** @param {string} repo `owner/name` */
-export function issueUrl(repo) {
-  return `${API_ROOT}/repos/${repo}/issues?state=open&sort=created&direction=desc&per_page=${PER_PAGE}`;
+  return raw.filter((row) =>
+    row.pull_request === undefined
+    && !handled.has(row.number)
+    // GitHub renders every timestamp as `YYYY-MM-DDTHH:MM:SSZ`, which orders
+    // lexicographically: no parsing, and no clock skew against the API.
+    && (createdAfter === undefined || String(row.created_at ?? '') > createdAfter),
+  );
 }
 
 /**
- * Fetch one page of open issues with a conditional request.
+ * Open+closed, because "open" loses races.
+ *
+ * `state=open` samples a set an issue can leave before the next poll: on
+ * `earendil-works/pi` every issue from 2026-12-03 was opened and closed within
+ * 9–11 s (an automation files a PR and closes the issue), so a 5 s poll almost
+ * never observed one, and once it closed the page reverted to its previous
+ * content — same ETag, so the next round got 304 and learned nothing.
+ * `state=all` keeps a closed issue on page 1 until 30 newer rows push it off
+ * (about a day on that repo), which turns "catch it within 10 s" into
+ * "catch it before it scrolls away".
+ *
+ * @param {string} repo `owner/name`
+ */
+export function issueUrl(repo) {
+  return `${API_ROOT}/repos/${repo}/issues?state=all&sort=created&direction=desc&per_page=${PER_PAGE}`;
+}
+
+/**
+ * Fetch one page of issues (open and closed — see `issueUrl`) with a conditional request.
  *
  * Sending `if-none-match` lets GitHub answer 304 when nothing changed, and a 304
  * does not count against the rate limit. The caller owns the retry loop.
@@ -237,4 +260,101 @@ export async function fetchMentionPage({ etag, token, fetchImpl, signal }) {
 export function selectNewMentions(raw, seen) {
   const handled = new Set(seen);
   return raw.filter((row) => row.reason === 'mention' && !handled.has(row.id));
+}
+
+/**
+ * Numbers of the items *you* opened in a repo: `/issues` with `creator` is the
+ * one endpoint that filters server-side, and it returns pull requests as issues
+ * (they are flagged with `pull_request`), so one request covers both.
+ *
+ * @param {string} repo @param {string} login
+ */
+export function myOpenItemsUrl(repo, login) {
+  return `${API_ROOT}/repos/${repo}/issues?creator=${encodeURIComponent(login)}&state=open&per_page=100`;
+}
+
+/**
+ * One page of the items you opened. Conditional like the rest: a 304 means the
+ * set is unchanged and the caller keeps the numbers it already has.
+ *
+ * @param {object} options
+ * @param {string} options.repo
+ * @param {string} options.login
+ * @param {string} [options.etag]
+ * @param {string} [options.token]
+ * @param {typeof fetch} [options.fetchImpl]
+ * @param {AbortSignal} [options.signal]
+ */
+export async function fetchMyItemsPage({ repo, login, etag, token, fetchImpl, signal }) {
+  const result = await conditionalGet(myOpenItemsUrl(repo, login), { etag, token, fetchImpl, signal });
+  return { ...result, items: result.body };
+}
+
+/**
+ * Line-level review comments on pull requests.
+ *
+ * `/pulls/comments` is a separate feed from `/issues/comments`: a review that
+ * asks for a change on line 42 never appears in the issue-comment stream, so
+ * watching only that stream misses the comments that actually block a merge.
+ *
+ * @param {object} options
+ * @param {string} options.repo
+ * @param {string} [options.etag]
+ * @param {string} [options.token]
+ * @param {typeof fetch} [options.fetchImpl]
+ * @param {AbortSignal} [options.signal]
+ */
+export async function fetchReviewCommentPage({ repo, etag, token, fetchImpl, signal }) {
+  const url = `${API_ROOT}/repos/${repo}/pulls/comments?sort=created&direction=desc&per_page=100`;
+  const result = await conditionalGet(url, { etag, token, fetchImpl, signal });
+  return { ...result, comments: result.body };
+}
+
+/**
+ * The issue/PR number a comment hangs off, from either feed's URL.
+ *
+ * `issue_url` is `.../issues/12`, `pull_request_url` is `.../pulls/12`, and a
+ * review comment may carry only `html_url` (`.../pull/12#discussion_r9`). The
+ * number is the same in all three because PRs and issues share a numbering
+ * sequence.
+ *
+ * @param {object} comment
+ * @returns {number|null}
+ */
+export function commentItemNumber(comment) {
+  for (const value of [comment?.issue_url, comment?.pull_request_url, comment?.html_url]) {
+    const match = String(value ?? '').match(/\/(?:issues|pulls|pull)\/(\d+)\b/);
+    if (match) return Number(match[1]);
+  }
+  return null;
+}
+
+/**
+ * Keep comments that landed on an item you opened, and that you did not write.
+ *
+ * The repo-wide feeds cannot filter by author or by which items are yours, so
+ * every comment in the repository arrives and this is the only place the noise
+ * gets cut: a thread you never touched is not your conversation. Your own
+ * comments are dropped too — an agent that replies on your behalf must not
+ * wake itself up with its own answer.
+ *
+ * `@mentions` are deliberately not accepted here: the notification inbox
+ * already delivers them with the thread context, and accepting them in both
+ * places would post the same ping twice.
+ *
+ * @param {object[]} raw
+ * @param {Iterable<number>} mine item numbers you opened
+ * @param {object} [options]
+ * @param {string} [options.login] your login, to drop your own comments
+ * @returns {object[]}
+ */
+export function selectCommentsOnMine(raw, mine, { login } = {}) {
+  const ours = new Set(mine);
+  if (ours.size === 0) return [];
+  const me = login ? String(login).toLowerCase() : null;
+  return raw.filter((comment) => {
+    if (me && String(comment?.user?.login ?? '').toLowerCase() === me) return false;
+    const number = commentItemNumber(comment);
+    return number !== null && ours.has(number);
+  });
 }

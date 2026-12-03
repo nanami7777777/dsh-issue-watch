@@ -8,9 +8,30 @@
 
 | 监控项 | 接口 | 默认间隔 | 去重键 |
 |---|---|---|---|
-| 新 issue | `/repos/{o}/{r}/issues` | **5 秒** | issue number |
-| 新评论 | `/repos/{o}/{r}/issues/comments` | 30 秒 | comment id |
+| 新 issue | `/repos/{o}/{r}/issues?state=all` | **5 秒** | issue number + 创建时间下限 |
+| 我的 issue/PR 上的评论 | `/repos/{o}/{r}/issues/comments` | 30 秒 | comment id |
+| 我的 PR 上的行内 review | `/repos/{o}/{r}/pulls/comments` | 30 秒 | comment id |
 | @我 | `/notifications?all=true` | 60 秒 | notification id |
+
+新 issue 这条读的是 `state=all`，不是 `state=open`。原因是有仓库（`earendil-works/pi`）
+会把 issue 在 **9–11 秒**内关掉——自动化开一个 issue、提一个 PR、顺手把 issue 关掉。5 秒
+轮询去撞一个 10 秒窗口本来就靠运气；更糟的是它一关，列表内容回到原样，ETag 也跟着回到
+旧值，下一轮条件请求直接 304，插件连"这里刚发生过事"都不知道。`state=all` 让已关闭的
+issue 继续留在第一页，直到被 30 条更新的条目挤出去（那个仓库大约一天），于是判定从
+"必须在这 10 秒内撞上"变成"在它滚出第一页之前看到就行"。
+
+切到 `state=all` 时不能把第一页整页当新的，否则会把积压的已关闭 issue 全部补发一遍
+（本机实测 4 个仓库合计 21 条，超过 `PENDING_LIMIT=20`，最旧的会被直接丢掉）。所以
+state 里存一个 `createdAfter` 下限：在某个仓库第一次用 `state=all` 时设成"此刻"，之后
+不再推进——它只负责把升级前的历史挡在外面，去重仍然交给 `seen` 编号集合。时间戳按
+字符串比较（GitHub 一律返回 `YYYY-MM-DDTHH:MM:SSZ`，可以直接比大小，不用解析、也不受
+本机时钟偏差影响）。
+
+评论这一层是**服务端过滤不了的**：两个 comment 接口都只能按仓库拉，没有 author / "我的线程"
+参数。所以每轮先拉一次 `issues?creator=<我>`（带 ETag，304 不扣配额）拿到自己开的
+issue/PR 编号，再把评论窗口裁到这些编号上。别人的线程不投递，自己发的评论也不投
+（否则 agent 的回复会把自己唤醒）。@我 只走通知收件箱，不在评论层重复接一遍，否则同一条
+@ 会投两次。`commentScope: 'all'` 可以退回旧行为（全仓库评论都投），一般只在排查时用。
 
 发现新条目后，优先投递到**你正在用的那个 QQ 会话**：
 
@@ -112,6 +133,8 @@ repos:
 | `commentIntervalSeconds` | 30 | 15–3600 |
 | `mentionIntervalSeconds` | 60 | 15–3600 |
 | `watchComments` | true | 关掉就完全不轮询评论，也不占配额 |
+| `commentScope` | `mine` | `mine` = 只投自己开的 issue/PR 上的评论；`all` = 全仓库评论都投（旧行为） |
+| `githubLogin` | dashboard.login | 判断"我开的线程"用哪个账号。默认跟看板一致 |
 | `watchMentions` | true | 同上，@我 这条最不稳，出问题可以单独关 |
 | `maxConcurrent` | 2 | 1–10，同时跑的私有会话数上限 |
 | `deliverToQQ` | true | 投递到活着的 QQ 会话 |
@@ -161,11 +184,11 @@ import('./poll.js').then(async (m) => {
 - **dsh 重启 / 插件热重载后要激活一次**。session records 在内存里，`ctx.agents.get()` 只认活着的 agent。改配置触发的热重载会把 qqbot 挂的 agent 一起卸掉，于是在那期间到达的条目找不到收件人。**在 QQ 里随便说一句话就会恢复**（qqbot 会 resume 那个会话，插件下一轮就能认到）。
   这期间到达的条目不会丢：它们进排队区并落到 `~/.dsh/issue-watch-state.json` 的 `pending` 字段，重载后由新实例读回，QQ 会话一醒来就补投（每轮最多补 5 条，免得一次刷屏）。所以"热重载"的代价只是延迟，不是丢失。
 - **同一仓库可能并发两个会话**，都改同一份代码。`maxConcurrent` 只限制总数，没做按仓库串行。
-- **单页上限会漏条目**。评论和 issue 都只取最新一页（评论 `per_page=100`，issue 30 条）。如果两次轮询之间新增超过一页，最早那几条既不会被记录也不会投递。高频仓库（比如 agentscope）实际可能触发。修法是翻页补齐，或在检测到"整页都是新的"时告警——目前没做。
+- **单页上限会漏条目**。评论和 issue 都只取最新一页（评论 `per_page=100`，issue 30 条，`creator` 过滤后最多 100 个自己的条目）。如果两次轮询之间新增超过一页，最早那几条既不会被记录也不会投递。高频仓库（比如 agentscope）实际可能触发。修法是翻页补齐，或在检测到"整页都是新的"时告警——目前没做。注意 `state=all` 让这一页的周转更快（一条 issue 的开关两次都会改内容），所以这个上限比 `state=open` 时期更容易被撞到。
 - **失败只打日志**，连续拉取失败不会通知你。
 - **issue 正文是不可信输入**。prompt 里已经用分隔标记包住它并声明当作数据，但这只是软约束；真正可靠的做法是配 `approval`，让写文件、跑命令这类动作必须人工确认。
 - **@我 是按 thread 聚合的**。同一个 issue 里被 @ 三次，通知列表里始终只有一条，所以它给的是"哪个话题有新动静"，不是每条消息。要拿到具体内容得再进 thread 拉评论——这一步没做，目前只把标题交给 agent，让它自己去读。
-- **PR 的行内 review comment 不覆盖**。`issues/comments` 只包含 issue 评论和 PR 的对话区评论；代码行上的评论在 `/pulls/comments`，是另一个接口，没接。
+- **行内 review 评论只覆盖 PR**。`/pulls/comments` 只按 PR 出现；issue 上的评论走另一条 feed，两者都裁到"我开的编号"上。
 - 会话跑完不主动 `dispose`，agent 会留在内存里（这样还能回看处理过程）。插件卸载时统一回收。
 
 ## License

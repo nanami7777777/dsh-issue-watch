@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  commentItemNumber,
   fetchCommentPage,
   fetchIssuePage,
   fetchMentionPage,
+  fetchMyItemsPage,
+  fetchReviewCommentPage,
+  issueUrl,
   mergeSeen,
+  myOpenItemsUrl,
   renderCommentPrompt,
   renderMentionPrompt,
   renderPrompt,
+  selectCommentsOnMine,
   selectNewComments,
   selectNewIssues,
   selectNewMentions,
@@ -30,6 +36,36 @@ test('selectNewIssues drops pull requests', () => {
 
 test('selectNewIssues drops numbers already handled', () => {
   assert.deepEqual(selectNewIssues([row(1), row(2)], [1]).map((i) => i.number), [2]);
+});
+
+test('selectNewIssues keeps an issue that was closed before the next poll', () => {
+  // `earendil-works/pi` closes issues 9-11 s after opening them, so the feed
+  // reads `state=all`; a closed row is still news if it is new news.
+  const rows = [row(7, { state: 'closed', created_at: '2026-12-03T07:54:24Z' })];
+  assert.deepEqual(
+    selectNewIssues(rows, [], '2026-12-03T00:00:00Z').map((i) => i.number), [7]);
+});
+
+test('selectNewIssues drops anything at or before the feed floor', () => {
+  const rows = [
+    row(1, { created_at: '2026-11-24T10:00:00Z' }),
+    row(2, { created_at: '2026-12-03T00:00:00Z' }),
+    row(3, { created_at: '2026-12-03T00:00:01Z' }),
+  ];
+  assert.deepEqual(
+    selectNewIssues(rows, [], '2026-12-03T00:00:00Z').map((i) => i.number), [3]);
+});
+
+test('selectNewIssues refuses a row whose age it cannot prove', () => {
+  const rows = [row(1)];
+  assert.deepEqual(selectNewIssues(rows, [], '2026-12-03T00:00:00Z'), []);
+  assert.deepEqual(selectNewIssues(rows, []).map((i) => i.number), [1]);
+});
+
+test('the issue feed reads closed rows too', () => {
+  // `state=open` is a race: the row is gone before the next 5 s tick, and the
+  // page reverts to its old ETag so the poll learns nothing.
+  assert.match(issueUrl('o/r'), /[?&]state=all(&|$)/);
 });
 
 test('fetchIssuePage sends a conditional request and reports 304', async () => {
@@ -193,4 +229,77 @@ test('renderCommentPrompt fills the comment body', () => {
 test('renderMentionPrompt uses the repository and subject title', () => {
   const text = renderMentionPrompt('{{repo}} / {{body}}', mention('x'));
   assert.equal(text, 'o/r / a thread');
+});
+
+test('selectCommentsOnMine keeps only comments on my own items', () => {
+  const raw = [
+    comment(1, { issue_url: 'https://api.github.com/repos/o/r/issues/7' }),
+    comment(2, { issue_url: 'https://api.github.com/repos/o/r/issues/9' }),
+  ];
+  assert.deepEqual(selectCommentsOnMine(raw, [7], {}).map((c) => c.id), [1]);
+});
+
+test('selectCommentsOnMine drops comments I wrote myself', () => {
+  const raw = [
+    comment(1, { issue_url: 'https://api.github.com/repos/o/r/issues/7', user: { login: 'nanami7777777' } }),
+    comment(2, { issue_url: 'https://api.github.com/repos/o/r/issues/7', user: { login: 'reviewer' } }),
+  ];
+  // An agent replying on my behalf must not wake itself up with its own answer.
+  assert.deepEqual(selectCommentsOnMine(raw, [7], { login: 'nanami7777777' }).map((c) => c.id), [2]);
+});
+
+test('selectCommentsOnMine is case-insensitive about the login', () => {
+  const raw = [comment(1, { issue_url: 'https://api.github.com/repos/o/r/issues/7', user: { login: 'Nanami7777777' } })];
+  assert.deepEqual(selectCommentsOnMine(raw, [7], { login: 'nanami7777777' }), []);
+});
+
+test('selectCommentsOnMine delivers nothing when I have no open items', () => {
+  const raw = [comment(1, { issue_url: 'https://api.github.com/repos/o/r/issues/7' })];
+  assert.deepEqual(selectCommentsOnMine(raw, [], {}), []);
+});
+
+test('selectCommentsOnMine still accepts review comments on my PR', () => {
+  const raw = [{ id: 4, body: 'nit', pull_request_url: 'https://api.github.com/repos/o/r/pulls/12' }];
+  assert.deepEqual(selectCommentsOnMine(raw, [12], {}).map((c) => c.id), [4]);
+});
+
+test('commentItemNumber reads both feeds and the html-only form', () => {
+  assert.equal(commentItemNumber({ issue_url: 'https://api.github.com/repos/o/r/issues/12' }), 12);
+  assert.equal(commentItemNumber({ pull_request_url: 'https://api.github.com/repos/o/r/pulls/13' }), 13);
+  assert.equal(commentItemNumber({ html_url: 'https://github.com/o/r/pull/14#discussion_r9' }), 14);
+  assert.equal(commentItemNumber({}), null);
+});
+
+test('myOpenItemsUrl asks GitHub for my items only', () => {
+  // Server-side filtering is the point: the repo-wide feeds cannot be narrowed.
+  assert.equal(
+    myOpenItemsUrl('o/r', 'nanami7777777'),
+    'https://api.github.com/repos/o/r/issues?creator=nanami7777777&state=open&per_page=100',
+  );
+});
+
+test('fetchMyItemsPage carries the etag and reports 304', async () => {
+  let sent;
+  const fetchImpl = async (_url, options) => {
+    sent = options.headers['if-none-match'];
+    return new Response(null, { status: 304 });
+  };
+  const page = await fetchMyItemsPage({ repo: 'o/r', login: 'me', etag: 'W/"m"', fetchImpl });
+  assert.equal(sent, 'W/"m"');
+  assert.equal(page.notModified, true);
+  assert.deepEqual(page.items, []);
+});
+
+test('fetchReviewCommentPage hits the review-comment feed', async () => {
+  let requested;
+  const fetchImpl = async (url) => {
+    requested = url;
+    return new Response(JSON.stringify([{ id: 9, pull_request_url: 'https://api.github.com/repos/o/r/pulls/3' }]), {
+      status: 200,
+      headers: { etag: 'W/"r"' },
+    });
+  };
+  const page = await fetchReviewCommentPage({ repo: 'o/r', fetchImpl });
+  assert.match(requested, /\/repos\/o\/r\/pulls\/comments\?sort=created/);
+  assert.equal(page.comments.length, 1);
 });

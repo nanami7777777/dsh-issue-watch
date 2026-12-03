@@ -8,10 +8,13 @@ import {
   fetchCommentPage,
   fetchIssuePage,
   fetchMentionPage,
+  fetchMyItemsPage,
+  fetchReviewCommentPage,
   mergeSeen,
   renderCommentPrompt,
   renderMentionPrompt,
   renderPrompt,
+  selectCommentsOnMine,
   selectNewComments,
   selectNewIssues,
   selectNewMentions,
@@ -99,6 +102,33 @@ const PENDING_LIMIT = 20;
 const FLUSH_BATCH = 5;
 
 /**
+ * Normalise the periodic board settings.
+ *
+ * The board is opt-in: it needs `gh` for the data and a headless Chrome for the
+ * screenshot, and neither is guaranteed on a machine that can otherwise run the
+ * plugin fine.
+ */
+function resolveDashboard(input) {
+  const raw = input ?? {};
+  const outDir = raw.outDir ?? join(homedir(), '.dsh', 'dashboard');
+  const minutes = Number(raw.intervalMinutes ?? 60);
+  return {
+    enabled: raw.enabled === true,
+    // Below five minutes the board would mostly be re-taking the same picture
+    // while burning search quota (30/min authenticated).
+    intervalMinutes: Number.isFinite(minutes) && minutes >= 5 ? Math.round(minutes) : 60,
+    outDir,
+    png: join(outDir, 'index.png'),
+    html: join(outDir, 'index.html'),
+    login: raw.login ?? 'nanami7777777',
+    width: Number(raw.width ?? 1200),
+    // How long to wait before the first build, so a freshly started process
+    // shows a board without waiting a whole interval.
+    warmupSeconds: Number(raw.warmupSeconds ?? 20),
+  };
+}
+
+/**
  * Validate deployment settings before any timer starts.
  * Fails loudly rather than silently polling nothing.
  *
@@ -151,6 +181,13 @@ export function resolveConfig(config = {}) {
     maxConcurrent: config.maxConcurrent ?? 2,
     watchComments: config.watchComments ?? true,
     watchMentions: config.watchMentions ?? true,
+    // Whose comments are worth a ping. 'mine' keeps the two repo-wide comment
+    // feeds down to the threads this account opened; 'all' is the old
+    // behaviour, where every comment in the repository is forwarded.
+    commentScope: config.commentScope ?? 'mine',
+    // The account those threads belong to. Defaults to the dashboard's login so
+    // the board and the watcher agree on who "me" is.
+    githubLogin: config.githubLogin ?? config.dashboard?.login ?? 'nanami7777777',
     promptTemplate: config.promptTemplate ?? DEFAULT_TEMPLATE,
     commentTemplate: config.commentTemplate ?? DEFAULT_COMMENT_TEMPLATE,
     mentionTemplate: config.mentionTemplate ?? DEFAULT_MENTION_TEMPLATE,
@@ -181,10 +218,20 @@ export function resolveConfig(config = {}) {
     // closed one step later. "never" tells the model up front not to request
     // escalation. Neither policy auto-approves anything.
     approvalPolicy: config.approvalPolicy ?? 'never',
+    // Periodic board. A chat of one-message-per-event is unreadable once three
+    // repos are busy, so the board is the digest: build a PNG of every project,
+    // PR and issue that is still in play, then let the QQ agent post the image.
+    dashboard: resolveDashboard(config.dashboard),
   };
 
   if (!['ask', 'never'].includes(resolved.approvalPolicy)) {
     throw new Error('issue-watch: approvalPolicy must be "ask" or "never".');
+  }
+  if (!['mine', 'all'].includes(resolved.commentScope)) {
+    throw new Error('issue-watch: commentScope must be "mine" or "all".');
+  }
+  if (typeof resolved.githubLogin !== 'string' || resolved.githubLogin.length === 0) {
+    throw new Error('issue-watch: githubLogin must be a non-empty GitHub login.');
   }
   if (resolved.qqSessionId !== undefined
     && (typeof resolved.qqSessionId !== 'string' || resolved.qqSessionId.length === 0)) {
@@ -365,6 +412,9 @@ export function apply(ctx, config = {}) {
   /** @type {{ key: string, prompt: string }[]} */
   const pending = [];
 
+  /** Guards the board timer so a slow build cannot stack up. */
+  let boardBusy = false;
+
   /**
    * Mirror the queue into the state file.
    *
@@ -491,6 +541,13 @@ export function apply(ctx, config = {}) {
         const stored = state.repos[repo] ?? {};
         const previous = stored.issue ?? (stored.etag ? stored : { seen: [] });
 
+        // Frozen floor, set once, when this repo's feed started reading `state=all`.
+        // Without it the first poll would replay everything still on page 1 — on this
+        // machine that was 21 already-closed issues across four repos, more than
+        // PENDING_LIMIT, so the oldest would have been dropped on the floor. From here
+        // `seen` does the dedupe; the floor only excludes pre-upgrade history.
+        const createdAfter = previous.createdAfter ?? new Date().toISOString().replace(/\.\d+Z$/, 'Z');
+
         let page;
         try {
           page = await fetchIssuePage({ repo, etag: previous.etag, token: await authToken(), signal, fetchImpl: settings.fetchImpl });
@@ -500,7 +557,7 @@ export function apply(ctx, config = {}) {
         }
         if (page.notModified) continue;
 
-        const fresh = selectNewIssues(page.issues, previous.seen);
+        const fresh = selectNewIssues(page.issues, previous.seen, createdAfter);
         // A repo with no issues yet has an empty seen list forever, so "seen is
         // empty" would treat every round as the first and swallow the very
         // first issue. `primed` records that the baseline was taken.
@@ -529,6 +586,7 @@ export function apply(ctx, config = {}) {
           issue: {
             etag: page.etag,
             primed: true,
+            createdAfter,
             seen: mergeSeen(isFirstRun ? fresh.map((issue) => issue.number) : handled, previous.seen),
           },
         };
@@ -536,7 +594,23 @@ export function apply(ctx, config = {}) {
     });
   }
 
-  /** Poll repository-wide comments for every configured repo. */
+  /**
+   * Poll comments on the items you opened.
+   *
+   * Both comment feeds are repository-wide and cannot be filtered server-side
+   * (no author, no "my threads" parameter), so every comment in the repo
+   * arrives and the cut happens here: a thread you never opened is someone
+   * else's conversation and must not wake this session up.
+   *
+   * `@mentions` are deliberately NOT accepted here. The notification inbox
+   * (pollMentions) already delivers them with thread context, and taking them
+   * from both feeds would post the same ping twice.
+   *
+   * Two feeds, because they are disjoint: `/issues/comments` carries the
+   * conversation under an issue or PR, `/pulls/comments` carries line-level
+   * review remarks — the ones that actually block a merge never show up in the
+   * former.
+   */
   async function pollComments() {
     const signal = AbortSignal.timeout(20000);
     await flushPending();
@@ -545,48 +619,113 @@ export function apply(ctx, config = {}) {
         if (full()) return;
 
         const stored = state.repos[repo] ?? {};
-        const previous = stored.comment ?? { seen: [] };
+        const mine = await mineItemNumbers(repo, stored.mine, signal);
+        const next = { ...stored };
 
-        let page;
-        try {
-          page = await fetchCommentPage({ repo, etag: previous.etag, token: await authToken(), signal, fetchImpl: settings.fetchImpl });
-        } catch (error) {
-          logger.error(`issue-watch: comments ${repo} failed: ${error.message}`);
-          continue;
-        }
-        if (page.notModified) continue;
+        if (mine) next.mine = mine;
 
-        const fresh = selectNewComments(page.comments, previous.seen);
-        // A repo with no issues yet has an empty seen list forever, so "seen is
-        // empty" would treat every round as the first and swallow the very
-        // first issue. `primed` records that the baseline was taken.
-        const isFirstRun = previous.primed !== true && previous.etag === undefined;
+        const token = await authToken();
+        const feeds = [
+          {
+            key: 'comment',
+            // The prefix keeps ids unique across the two feeds: they are
+            // separate namespaces and a bare id could collide.
+            dispatchId: (comment) => `${repo}/comment-${comment.id}`,
+            load: (etag) => fetchCommentPage({ repo, etag, token, signal, fetchImpl: settings.fetchImpl }),
+          },
+          {
+            key: 'review',
+            dispatchId: (comment) => `${repo}/review-${comment.id}`,
+            load: (etag) => fetchReviewCommentPage({ repo, etag, token, signal, fetchImpl: settings.fetchImpl }),
+          },
+        ];
 
-        const handled = [];
-        for (const comment of fresh) {
-          if (isFirstRun || full()) break;
+        for (const feed of feeds) {
+          if (full()) break;
+
+          const previous = next[feed.key] ?? { seen: [] };
+
+          let page;
           try {
-            await dispatch(`${repo}/comment-${comment.id}`, renderCommentPrompt(settings.commentTemplate, repo, comment, cwdFor(repo), settings.replyLanguage), cwdFor(repo));
-            handled.push(comment.id);
+            page = await feed.load(previous.etag);
           } catch (error) {
-            logger.error(`issue-watch: could not deliver comment ${comment.id}: ${error.message}`);
+            logger.error(`issue-watch: ${feed.key}s ${repo} failed: ${error.message}`);
+            continue;
           }
-        }
+          if (page.notModified) continue;
 
-        if (isFirstRun) {
-          logger.info(`issue-watch: ${repo} first run, recorded ${fresh.length} existing comments without acting on them`);
-        }
+          const fresh = selectNewComments(page.comments, previous.seen);
+          // A repo with no issues yet has an empty seen list forever, so "seen is
+          // empty" would treat every round as the first and swallow the very
+          // first issue. `primed` records that the baseline was taken.
+          const isFirstRun = previous.primed !== true && previous.etag === undefined;
 
-        state.repos[repo] = {
-          ...stored,
-          comment: {
+          const relevant = mine === null
+            ? fresh
+            : selectCommentsOnMine(fresh, mine.numbers, { login: settings.githubLogin });
+          const skipped = fresh.filter((comment) => !relevant.includes(comment));
+
+          const handled = [];
+          for (const comment of relevant) {
+            if (isFirstRun || full()) break;
+            try {
+              await dispatch(feed.dispatchId(comment), renderCommentPrompt(settings.commentTemplate, repo, comment, cwdFor(repo), settings.replyLanguage), cwdFor(repo));
+              handled.push(comment.id);
+            } catch (error) {
+              logger.error(`issue-watch: could not deliver ${feed.key} ${comment.id}: ${error.message}`);
+            }
+          }
+
+          if (isFirstRun) {
+            logger.info(`issue-watch: ${repo} first run, recorded ${fresh.length} existing ${feed.key}s without acting on them`);
+          }
+
+          next[feed.key] = {
             etag: page.etag,
             primed: true,
-            seen: mergeSeen(isFirstRun ? fresh.map((comment) => comment.id) : handled, previous.seen),
-          },
-        };
+            // Skipped comments are recorded as handled too: the window is only
+            // the newest 100 rows, so re-testing the same irrelevant ones every
+            // round is pure churn.
+            seen: mergeSeen(
+              isFirstRun
+                ? fresh.map((comment) => comment.id)
+                : [...handled, ...skipped.map((comment) => comment.id)],
+              previous.seen,
+            ),
+          };
+        }
+
+        state.repos[repo] = next;
       }
     });
+  }
+
+  /**
+   * The issue/PR numbers this account opened in `repo`, refreshed lightly.
+   *
+   * `null` means "do not filter" (commentScope: 'all'). On a failed refresh the
+   * last known set is kept: an empty one would look like "you have no open
+   * items" and silently stop delivering.
+   */
+  async function mineItemNumbers(repo, previous, signal) {
+    if (settings.commentScope !== 'mine') return null;
+
+    const numbers = Array.isArray(previous?.numbers) ? previous.numbers : [];
+    try {
+      const page = await fetchMyItemsPage({
+        repo,
+        login: settings.githubLogin,
+        etag: previous?.etag,
+        token: await authToken(),
+        signal,
+        fetchImpl: settings.fetchImpl,
+      });
+      if (page.notModified) return { etag: page.etag, numbers };
+      return { etag: page.etag, numbers: page.items.map((row) => row.number) };
+    } catch (error) {
+      logger.error(`issue-watch: my items ${repo} failed: ${error.message}`);
+      return { etag: previous?.etag, numbers };
+    }
   }
 
   /** Poll the notification inbox for mentions. */
@@ -662,6 +801,74 @@ export function apply(ctx, config = {}) {
   schedule('issues', settings.issueIntervalSeconds, pollIssues);
   if (settings.watchComments) schedule('comments', settings.commentIntervalSeconds, pollComments);
   if (settings.watchMentions) schedule('mentions', settings.mentionIntervalSeconds, pollMentions);
+
+  /**
+   * Build the board in-process.
+   *
+   * Imported rather than spawned: the module is ESM with a side-effect-free
+   * top level, and spawning would have to guess whether `process.execPath` is a
+   * node binary or the electron shell dsh runs under.
+   */
+  async function buildBoard() {
+    const module = await import(new URL('./dashboard/index.mjs', import.meta.url).href);
+    return module.build({
+      login: settings.dashboard.login,
+      width: settings.dashboard.width,
+      outDir: settings.dashboard.outDir,
+    });
+  }
+
+  /**
+   * Ask the QQ agent to post the image.
+   *
+   * The plugin never touches QQ's upload API itself: the agent already has a
+   * `qqbot_send_file` tool bound to the live conversation, so handing it a path
+   * reuses the verified path - and the agent can say what actually changed
+   * instead of the plugin reciting numbers.
+   */
+  function boardPrompt(png) {
+    return `看板刷新了：${png}
+
+把这张图发给主人（用 qqbot_send_file，target 就是现在这个会话），然后用一两句话点出他最该注意的地方——哪个 PR 被人要求改、哪个 CI 挂了、哪个 issue 有人在等回复。
+
+不要逐条念，也不要复述统计数字，图里都有。`;
+  }
+
+  async function publishBoard() {
+    if (boardBusy) return;
+    boardBusy = true;
+    try {
+      const result = await buildBoard();
+      logger.info(`issue-watch: board written ${result.png} (${result.size.width}x${result.size.height})`);
+      const qq = await findQQAgent();
+      if (qq === undefined) {
+        // A board is only useful while fresh, so it is dropped rather than
+        // queued the way issues are.
+        logger.warn('issue-watch: board built but no live QQ session to post it to');
+        return;
+      }
+      qq.agent.followup(userMessage(boardPrompt(result.png)));
+      logger.info(`issue-watch: board -> QQ session ${qq.sessionId}`);
+    } catch (error) {
+      logger.error(`issue-watch: board failed: ${error.message}`);
+    } finally {
+      boardBusy = false;
+    }
+  }
+
+  if (settings.dashboard.enabled) {
+    ctx.effect(() => {
+      const every = settings.dashboard.intervalMinutes * 60_000;
+      const timer = setInterval(() => void publishBoard(), every);
+      const warmup = setTimeout(() => void publishBoard(), Math.max(0, settings.dashboard.warmupSeconds) * 1000);
+      return () => {
+        clearInterval(timer);
+        clearTimeout(warmup);
+      };
+    });
+    logger.info(`issue-watch: board every ${settings.dashboard.intervalMinutes} min -> ${settings.dashboard.png}`);
+  }
+
 
   // One line the user can grep for after install: it says whether the first
   // issue will land in QQ or in a private dsh session, and why.
