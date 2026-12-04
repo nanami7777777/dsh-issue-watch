@@ -358,3 +358,45 @@ export function selectCommentsOnMine(raw, mine, { login } = {}) {
     return number !== null && ours.has(number);
   });
 }
+
+/** HTTP statuses worth a second attempt; 4xx (including 403 rate limits) are not. */
+const RETRYABLE_STATUSES = new Set([500, 502, 503, 504]);
+/** Socket-level failures that are usually a short network blip. */
+const RETRYABLE_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN']);
+
+/** Whether a failed request is worth retrying after a short delay. */
+export function isTransientError(error) {
+  if (typeof error?.status === 'number') return RETRYABLE_STATUSES.has(error.status);
+  if (error?.name === 'TimeoutError' || error?.name === 'AbortError') return true;
+  return RETRYABLE_CODES.has(error?.code);
+}
+
+/**
+ * Run one request, retrying transient failures with exponential backoff.
+ *
+ * Every attempt gets a fresh timeout signal, so a request that timed out can
+ * be retried rather than starting with an already-expired signal.
+ *
+ * @param {(signal: AbortSignal) => Promise<any>} operation
+ * @param {object} [options]
+ * @param {number} [options.attempts] total tries, including the first
+ * @param {number} [options.delayMs] base backoff; doubles each retry
+ * @param {number} [options.timeoutMs] per-attempt timeout
+ * @param {AbortSignal} [options.signal] external cancellation, if any
+ */
+export async function withRetry(operation, { attempts = 2, delayMs = 250, timeoutMs = 20000, signal } = {}) {
+  let lastError;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      const timeout = AbortSignal.timeout(timeoutMs);
+      return await operation(signal === undefined ? timeout : AbortSignal.any([signal, timeout]));
+    } catch (error) {
+      lastError = error;
+      if (attempt + 1 >= attempts || !isTransientError(error)) throw error;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs * 2 ** attempt));
+      }
+    }
+  }
+  throw lastError;
+}
