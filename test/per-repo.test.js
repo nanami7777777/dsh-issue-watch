@@ -34,6 +34,26 @@ test('the claim-before-reading flow survives the gate injection', () => {
   assert.match(tpl, /认领/);
 });
 
+test('the issue prompt claims before it reports, and a lost race says nothing', () => {
+  for (const repo of Object.keys(REPOS)) {
+    const tpl = resolveConfig({ ...base, repos: [repo] }).repoConfigs[repo].promptTemplate;
+
+    // Reporting before claiming is what produced a "new issue" message followed,
+    // minutes later, by "someone else already claimed it". The claim has to come
+    // first, so the report is only ever sent for an issue we actually hold.
+    const claimAt = tpl.indexOf('第二步，认领');
+    const reportAt = tpl.indexOf('发第一条消息');
+    assert.ok(claimAt >= 0, `${repo}: the claim step is missing`);
+    assert.ok(reportAt > claimAt, `${repo}: the report is not gated on the claim`);
+    assert.ok(!tpl.includes('先回一条消息'), `${repo}: still reports before claiming`);
+
+    // An issue that is closed, already has a fix PR, or is assigned to someone
+    // else is not ours to announce.
+    assert.match(tpl, /也不要发消息/, `${repo}: a race we lost still reports`);
+    assert.match(tpl, /没确认到就当作没认到/, `${repo}: an unconfirmed claim is treated as a claim`);
+  }
+});
+
 test('an explicit per-repo template beats the built-in profile', () => {
   const mine = '自定义：{{repo}}#{{number}}';
   const resolved = resolveConfig({

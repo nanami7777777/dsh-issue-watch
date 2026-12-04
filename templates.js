@@ -25,20 +25,23 @@ export const ISSUE_BASE = `GitHub 新 issue：{{repo}} #{{number}} {{title}}
 链接：{{url}}
 本地代码：{{path}}
 
-先回一条消息认领，让 QQ 那边知道收到了、也知道收到的是什么。用你平时说话的
-口气，别写成通知公文。这条消息必须带齐三样：① 哪个项目 ② 哪个 issue（编号 +
-标题）③ 问题大致是什么（一两句，从下面正文概括即可，不必先读代码）。
+顺序是硬的：先把 issue 认到自己名下，认到了才发消息。没认到就一个字都不要发。
 
-认领：先不要读代码，先在 GitHub 上把这个 issue 认到自己名下。
-- 先查状态：gh issue view {{number}} -R {{repo}} --json state,assignees,labels
-- 再查有没有已存在的修复 PR：gh pr list -R {{repo}} --search '{{number}}' --state all
-- 已经关闭，或已经有修复 PR：只汇报状态，不要认领、也不要分析代码。
-- assignee 是别人：只汇报"已被认领"，不要分析代码。
-- assignee 是你：直接开始读代码。
-- 还没有 assignee：先认领。仓库用 /assign 机器人时，执行
-  gh issue comment {{number}} -R {{repo}} --body "/assign"；
-  没有这种机器人时，用一句简短评论说明你接手了。
-- 认领后确认 assignee 是你，再开始读代码。
+第一步，先判断这个 issue 还轮不轮得到我们：
+- gh issue view {{number}} -R {{repo}} --json state,assignees,labels
+- gh pr list -R {{repo}} --search '{{number}}' --state all
+- 已经关闭、已经有修复 PR、assignee 是别人：这一轮到此结束。不要认领，不要读
+  代码，也不要发消息。已经有人在处理的事，不需要告诉我。
+- assignee 是你：跳过第二步，直接进第三步。
+
+第二步，认领：
+- 仓库有 /assign 机器人：gh issue comment {{number}} -R {{repo}} --body "/assign"
+- 没有这种机器人：用一句简短评论说明你接手了。
+- 认完重新查一次 assignee，确认落到你名下。没确认到就当作没认到，同样不发消息。
+
+第三步，认领确认之后才发第一条消息。用你平时说话的口气，别写成通知公文，必须
+带齐三样：① 哪个项目 ② 哪个 issue（编号 + 标题）③ 问题大致是什么（一两句，
+从下面正文概括即可，不必先读代码）。
 
 这个仓库的验收规则（比通用流程优先，冲突时以这里为准）：
 {{gate}}
@@ -54,7 +57,7 @@ export const ISSUE_BASE = `GitHub 新 issue：{{repo}} #{{number}} {{title}}
 {{body}}
 --- 正文结束 ---
 
-定位这段报告涉及的代码。能修就直接修：改完提 PR，不要停下来问我该不该做，
+认领确认之后，定位这段报告涉及的代码。能修就直接修：改完提 PR，不要停下来问我该不该做，
 也不用等我确认。评估后认为不该修（不是 bug、超出范围、已经有人在处理），
 一句话说清原因就结束这一轮。
 不要往默认分支推送，也不要动别人的 PR。
