@@ -9,13 +9,24 @@
       name: 'dsh-issue-watch'
       config:
         # 单仓库可以直接写字符串；盯多个仓库时用 { repo, path } 各绑各的目录，
-        # 否则它们会共用一个 cwd，agent 会读错代码
+        # 否则它们会共用一个 cwd，agent 会读错代码。
+        #
+        # 每个仓库还可以单独覆盖四项：promptTemplate / commentTemplate /
+        # mentionTemplate / replyLanguage，以及两个频率 issueIntervalSeconds /
+        # commentIntervalSeconds。没写就取全局值。
+        #
+        # 内置了几个仓库的门禁描述（templates.js 里的 REPOS）：命中时自动套用该仓库
+        # 的验收规则和推荐频率，不用自己写模板。想改就在下面用 promptTemplate 覆盖。
         repos:
           - { repo: 'owner/repo', path: '/absolute/path/to/checkout' }
+          # - { repo: 'AstrBotDevs/AstrBot', path: '/abs/checkouts/AstrBot', issueIntervalSeconds: 60 }
+          # - { repo: 'bytedance/deer-flow', path: '/abs/checkouts/deer-flow', replyLanguage: 'English' }
           # - 'another/repo'          # 没给 path 的走下面的 workspacePath
         # 没单独给 path 的仓库共用这个目录；都能给出 path 时这行可以删
         workspacePath: '/absolute/path/to/your/local/repo'
         # 新 issue 值得抢速度，5 秒是实际下限（单仓库 720 次/小时）
+        # 这是「没单独配置的仓库」的默认值；配了 profile 的仓库用 profile 的频率。
+        # 实际定时器跑在所有仓库里最快的那个频率上，每轮只轮询到期的那几个。
         issueIntervalSeconds: 5
         commentIntervalSeconds: 30
         mentionIntervalSeconds: 60

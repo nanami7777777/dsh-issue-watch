@@ -13,6 +13,7 @@
     "index.js",
     "poll.js",
     "qq.js",
+    "templates.js",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"

@@ -20,6 +20,7 @@ import {
   selectNewMentions,
 } from './poll.js';
 import { DEFAULT_PREFS_FILE, readQQPrefs, selectQQSessionIds } from './qq.js';
+import { COMMENT_BASE, ISSUE_BASE, REPOS, applyGate } from './templates.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -162,6 +163,10 @@ export function resolveConfig(config = {}) {
   // read the wrong code.
   const repos = [];
   const repoPaths = {};
+  // Per-repo overrides, validated but not yet merged with the globals: the
+  // globals themselves are not resolved until below.
+  const overrides = {};
+  const OVERRIDE_KEYS = ['promptTemplate', 'commentTemplate', 'mentionTemplate', 'replyLanguage'];
   for (const entry of raw) {
     const repo = typeof entry === 'string' ? entry : entry?.repo;
     if (typeof repo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(repo)) {
@@ -175,6 +180,26 @@ export function resolveConfig(config = {}) {
         throw new Error(`issue-watch: path for "${repo}" must be a non-empty absolute path.`);
       }
       repoPaths[repo] = path;
+    }
+
+    if (typeof entry === 'object' && entry !== null) {
+      const own = {};
+      for (const key of OVERRIDE_KEYS) {
+        if (entry[key] === undefined) continue;
+        if (typeof entry[key] !== 'string' || entry[key].length === 0) {
+          throw new Error(`issue-watch: ${key} for "${repo}" must be a non-empty string.`);
+        }
+        own[key] = entry[key];
+      }
+      for (const key of ['issueIntervalSeconds', 'commentIntervalSeconds']) {
+        if (entry[key] === undefined) continue;
+        const [min, max] = INTERVAL_LIMITS[key];
+        if (!Number.isInteger(entry[key]) || entry[key] < min || entry[key] > max) {
+          throw new Error(`issue-watch: ${key} for "${repo}" must be an integer between ${min} and ${max}.`);
+        }
+        own[key] = entry[key];
+      }
+      if (Object.keys(own).length > 0) overrides[repo] = own;
     }
     repos.push(repo);
   }
@@ -262,6 +287,34 @@ export function resolveConfig(config = {}) {
   }
   if (!Number.isInteger(resolved.maxConcurrent) || resolved.maxConcurrent < 1 || resolved.maxConcurrent > 10) {
     throw new Error('issue-watch: maxConcurrent must be an integer between 1 and 10.');
+  }
+
+  /**
+   * Fold each repo's own gate rules and cadence over the globals.
+   *
+   * Precedence, per setting: explicit per-repo value > the built-in profile for
+   * a repo `templates.js` knows > global config > built-in default. The built-in
+   * profile matters because the acceptance rules that actually decide whether a
+   * PR gets merged differ per repo — AstrBot closes a UI change that forgets
+   * docs/zh and docs/en, deer-flow wants the trigger and the pain spelled out —
+   * and the cadence should follow how fast that repo's issues get picked up.
+   */
+  resolved.repoConfigs = {};
+  for (const repo of repos) {
+    const own = overrides[repo] ?? {};
+    const profile = REPOS[repo];
+    const gated = (base) => applyGate(base, profile.gate);
+    resolved.repoConfigs[repo] = {
+      path: repoPaths[repo],
+      promptTemplate: own.promptTemplate
+        ?? (profile === undefined ? resolved.promptTemplate : gated(ISSUE_BASE)),
+      commentTemplate: own.commentTemplate
+        ?? (profile === undefined ? resolved.commentTemplate : gated(COMMENT_BASE)),
+      mentionTemplate: own.mentionTemplate ?? resolved.mentionTemplate,
+      replyLanguage: own.replyLanguage ?? resolved.replyLanguage,
+      issueIntervalSeconds: own.issueIntervalSeconds ?? profile?.cadence ?? resolved.issueIntervalSeconds,
+      commentIntervalSeconds: own.commentIntervalSeconds ?? resolved.commentIntervalSeconds,
+    };
   }
   return resolved;
 }
@@ -394,6 +447,55 @@ export function apply(ctx, config = {}) {
   }
 
   const cwdFor = (repo) => settings.repoPaths[repo] ?? settings.workspacePath;
+
+  /** Per-repo settings, with the globals as the fallback for an unknown repo. */
+  function repoCfg(repo) {
+    return settings.repoConfigs[repo] ?? {
+      promptTemplate: settings.promptTemplate,
+      commentTemplate: settings.commentTemplate,
+      mentionTemplate: settings.mentionTemplate,
+      replyLanguage: settings.replyLanguage,
+      issueIntervalSeconds: settings.issueIntervalSeconds,
+      commentIntervalSeconds: settings.commentIntervalSeconds,
+    };
+  }
+
+  /**
+   * Per-repo, per-feed "when may this poll again".
+   *
+   * One timer cannot carry per-repo cadences, and one timer per repo per feed
+   * would be a dozen timers for four repos. Instead every feed keeps a single
+   * timer at the fastest cadence in play and each round polls only the repos
+   * that are due, so a repo whose issues sit for days costs nothing while a repo
+   * whose issues get claimed in minutes is still caught quickly.
+   *
+   * The stamp is written when a repo is actually worked on, not when it is
+   * filtered, so a round that bails out on `maxConcurrent` leaves the skipped
+   * repos due for the next tick instead of benching them for a whole interval.
+   */
+  const nextDue = new Map();
+  // Tolerance between "when the stamp says it is due" and "when the next tick
+  // actually fires". Without it, a repo whose cadence equals the tick lands a
+  // few milliseconds short on every round — the timer fires at t+3000 while the
+  // stamp was written at t+3005 — so every other tick is skipped and a 3-second
+  // repo silently polls at 6. The window is far smaller than any allowed
+  // cadence (3 s floor), so it cannot cause a double poll either.
+  const DUE_TOLERANCE_MS = 250;
+  const dueKey = (feed, repo) => `${feed}::${repo}`;
+  const isDue = (feed, repo, now) => now + DUE_TOLERANCE_MS >= (nextDue.get(dueKey(feed, repo)) ?? 0);
+  const markPolled = (feed, repo, seconds, now) => {
+    nextDue.set(dueKey(feed, repo), now + seconds * 1000);
+  };
+
+  /** The fastest cadence across repos, so no repo waits longer than its own. */
+  function tickSeconds(key) {
+    let fastest = settings[key];
+    for (const repo of settings.repos) {
+      const value = repoCfg(repo)[key];
+      if (Number.isFinite(value) && value < fastest) fastest = value;
+    }
+    return fastest;
+  }
 
   async function startSession(key, prompt, cwd) {
     const options = agentOptions();
@@ -546,13 +648,18 @@ export function apply(ctx, config = {}) {
     if (delivered > 0 || items.length > 0) void persistPending();
   }
 
-  /** Poll new issues for every configured repo. */
+  /** Poll new issues for every configured repo that is due. */
   async function pollIssues() {
     const signal = AbortSignal.timeout(20000);
     await flushPending();
+    const now = Date.now();
+    const due = settings.repos.filter((repo) => isDue('issue', repo, now));
+    if (due.length === 0) return;
     await withState(async (state) => {
-      for (const repo of settings.repos) {
-        if (full()) return;
+      for (const repo of due) {
+        if (full()) break;
+        const cfg = repoCfg(repo);
+        markPolled('issue', repo, cfg.issueIntervalSeconds, now);
 
         // Older state files stored { etag, seen } directly on the repo entry.
         const stored = state.repos[repo] ?? {};
@@ -587,7 +694,7 @@ export function apply(ctx, config = {}) {
         for (const issue of fresh) {
           if (isFirstRun || full()) break;
           try {
-            await dispatch(`${repo}#${issue.number}`, renderPrompt(settings.promptTemplate, repo, issue, cwdFor(repo), settings.replyLanguage), cwdFor(repo));
+            await dispatch(`${repo}#${issue.number}`, renderPrompt(cfg.promptTemplate, repo, issue, cwdFor(repo), cfg.replyLanguage), cwdFor(repo));
             handled.push(issue.number);
           } catch (error) {
             logger.error(`issue-watch: could not deliver ${repo}#${issue.number}: ${error.message}`);
@@ -631,9 +738,14 @@ export function apply(ctx, config = {}) {
   async function pollComments() {
     const signal = AbortSignal.timeout(20000);
     await flushPending();
+    const now = Date.now();
+    const due = settings.repos.filter((repo) => isDue('comment', repo, now));
+    if (due.length === 0) return;
     await withState(async (state) => {
-      for (const repo of settings.repos) {
-        if (full()) return;
+      for (const repo of due) {
+        if (full()) break;
+        const cfg = repoCfg(repo);
+        markPolled('comment', repo, cfg.commentIntervalSeconds, now);
 
         const stored = state.repos[repo] ?? {};
         const mine = await mineItemNumbers(repo, stored.mine, signal);
@@ -686,7 +798,7 @@ export function apply(ctx, config = {}) {
           for (const comment of relevant) {
             if (isFirstRun || full()) break;
             try {
-              await dispatch(feed.dispatchId(comment), renderCommentPrompt(settings.commentTemplate, repo, comment, cwdFor(repo), settings.replyLanguage), cwdFor(repo));
+              await dispatch(feed.dispatchId(comment), renderCommentPrompt(cfg.commentTemplate, repo, comment, cwdFor(repo), cfg.replyLanguage), cwdFor(repo));
               handled.push(comment.id);
             } catch (error) {
               logger.error(`issue-watch: could not deliver ${feed.key} ${comment.id}: ${error.message}`);
@@ -773,7 +885,15 @@ export function apply(ctx, config = {}) {
       for (const notification of fresh) {
         if (isFirstRun || full()) break;
         try {
-          await dispatch(`mention-${notification.id}`, renderMentionPrompt(settings.mentionTemplate, notification, cwdFor(notification.repository?.full_name ?? ''), settings.replyLanguage), cwdFor(notification.repository?.full_name ?? ''));
+          // The inbox is global, but a mention still belongs to one repo, so its
+          // gate rules and reply language come from that repo's profile.
+          const repo = notification.repository?.full_name ?? '';
+          const cfg = repoCfg(repo);
+          await dispatch(
+            `mention-${notification.id}`,
+            renderMentionPrompt(cfg.mentionTemplate, notification, cwdFor(repo), cfg.replyLanguage),
+            cwdFor(repo),
+          );
           handled.push(notification.id);
         } catch (error) {
           logger.error(`issue-watch: could not deliver mention ${notification.id}: ${error.message}`);
@@ -815,8 +935,8 @@ export function apply(ctx, config = {}) {
     });
   }
 
-  schedule('issues', settings.issueIntervalSeconds, pollIssues);
-  if (settings.watchComments) schedule('comments', settings.commentIntervalSeconds, pollComments);
+  schedule('issues', tickSeconds('issueIntervalSeconds'), pollIssues);
+  if (settings.watchComments) schedule('comments', tickSeconds('commentIntervalSeconds'), pollComments);
   if (settings.watchMentions) schedule('mentions', settings.mentionIntervalSeconds, pollMentions);
 
   /**
@@ -890,9 +1010,14 @@ export function apply(ctx, config = {}) {
   // One line the user can grep for after install: it says whether the first
   // issue will land in QQ or in a private dsh session, and why.
   void (async () => {
+    // Per-repo cadence is the whole point of the split, so the line spells it
+    // out rather than hiding it behind one global number.
+    const cadence = settings.repos
+      .map((repo) => `${repo} ${repoCfg(repo).issueIntervalSeconds}s`)
+      .join(', ');
     logger.info(
-      `issue-watch: watching ${settings.repos.join(', ')} `
-      + `(issues ${settings.issueIntervalSeconds}s, comments ${settings.watchComments ? `${settings.commentIntervalSeconds}s` : 'off'}, `
+      `issue-watch: watching ${cadence} `
+      + `(comments ${settings.watchComments ? `${tickSeconds('commentIntervalSeconds')}s` : 'off'}, `
       + `mentions ${settings.watchMentions ? `${settings.mentionIntervalSeconds}s` : 'off'})`,
     );
     if (!settings.deliverToQQ) {

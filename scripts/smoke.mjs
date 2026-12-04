@@ -22,11 +22,22 @@ import { apply } from '../index.js';
 
 const QQ_SESSION = 'session-smoke-0001';
 
+/**
+ * The first poll freezes a `createdAfter` floor at "now", and `selectNewIssues`
+ * refuses any row it cannot prove is newer than that floor — a row with no
+ * `created_at` is exactly that. Without a timestamp here every fixture was
+ * silently classified as pre-existing history ("recorded 0 existing issues"),
+ * which made the whole script pass vacuously on the paths that expect a
+ * delivery. Keep fixtures ahead of the floor.
+ */
+const createdAt = () => new Date(Date.now() + 60_000).toISOString().replace(/\.\d+Z$/, 'Z');
+
 const issue = (number, title) => ({
   number,
   title,
   body: `body of ${number}`,
   html_url: `https://github.com/o/r/issues/${number}`,
+  created_at: createdAt(),
   user: { login: 'reporter' },
 });
 
@@ -48,6 +59,7 @@ async function scenario({
   fallbackLocalSession = false,
   wakeAfterMs,
   seed,
+  repos = ['o/r'],
 }) {
   const dir = await mkdtemp(join(tmpdir(), 'issue-watch-smoke-'));
   const prefsFile = join(dir, 'model-prefs.json');
@@ -112,14 +124,19 @@ async function scenario({
 
   // An empty repo on the first round: the case that breaks a "seen list is
   // empty means first run" heuristic, since the list stays empty until an
-  // issue shows up.
+  // issue shows up. Counted per repo, because a per-repo cadence is exactly
+  // what the scheduling test has to observe.
   let issueCalls = 0;
+  const callsByRepo = new Map();
   const fetchImpl = async (url) => {
     if (url.includes('/issues/comments') || url.includes('/notifications')) {
       return { status: 304, ok: true, headers: { get: () => null }, json: async () => [] };
     }
+    const key = url.match(/\/repos\/([^/]+\/[^/]+)\/issues/)?.[1] ?? 'unknown';
+    const perRepo = (callsByRepo.get(key) ?? 0) + 1;
+    callsByRepo.set(key, perRepo);
     issueCalls += 1;
-    const rows = issueCalls === 1
+    const rows = perRepo === 1
       ? []
       : issuesPerRound.map((n) => issue(n, n === 1 ? 'brand new' : 'second'));
     return {
@@ -131,7 +148,7 @@ async function scenario({
   };
 
   apply(ctx, {
-    repos: ['o/r'],
+    repos,
     workspacePath: dir,
     stateFile,
     qqPrefsFile: prefsFile,
@@ -150,7 +167,7 @@ async function scenario({
   await rm(dir, { recursive: true, force: true });
 
   const text = delivered.map((msg) => msg.content.map((part) => part.text).join('')).join('\n');
-  return { delivered, created, text, approvalCalls, state };
+  return { delivered, created, text, approvalCalls, state, callsByRepo };
 }
 
 let failed = 0;
@@ -218,6 +235,22 @@ console.log('scenario 5: a reloaded process picks the queue back up from disk');
   check('the parked item was delivered on the first round', delivered.length === 1);
   check('it is the item that was on disk', text.includes('遗留在队列里的旧条目'));
   check('the queue on disk is now empty', (state.pending ?? []).length === 0);
+}
+
+console.log('scenario 6: each repo polls on its own cadence, not the fastest one');
+{
+  // A fast repo must not lift a slow one to its own rate, and a slow repo must
+  // not throttle a fast one. Over 7 s: 'fast/r' (3 s) fires at t=0,3,6 and
+  // 'slow/r' (30 s) fires only at t=0.
+  const repos = [
+    { repo: 'fast/r', issueIntervalSeconds: 3 },
+    { repo: 'slow/r', issueIntervalSeconds: 30 },
+  ];
+  const { callsByRepo } = await scenario({ liveQQ: true, repos });
+  const fast = callsByRepo.get('fast/r') ?? 0;
+  const slow = callsByRepo.get('slow/r') ?? 0;
+  check(`the fast repo was polled repeatedly (${fast})`, fast >= 3);
+  check(`the slow repo was polled once (${slow})`, slow === 1);
 }
 
 process.exit(failed === 0 ? 0 : 1);

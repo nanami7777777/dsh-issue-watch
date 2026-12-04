@@ -132,9 +132,9 @@ repos:
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `repos` | 必填 | `owner/repo` 数组；也可写 `{ repo, path }` 给每个仓库绑自己的本地目录 |
+| `repos` | 必填 | `owner/repo` 数组；也可写 `{ repo, path }` 给每个仓库绑自己的本地目录，并逐仓库覆盖下面的模板与频率 |
 | `workspacePath` | 见上 | 没单独给 `path` 的仓库共用这个目录；每个仓库都给了 path 时可省 |
-| `issueIntervalSeconds` | 5 | 3–3600 |
+| `issueIntervalSeconds` | 5 | 3–3600。这是没单独配置的仓库的默认值 |
 | `commentIntervalSeconds` | 30 | 15–3600 |
 | `mentionIntervalSeconds` | 60 | 15–3600 |
 | `watchComments` | true | 关掉就完全不轮询评论，也不占配额 |
@@ -144,7 +144,7 @@ repos:
 | `maxConcurrent` | 2 | 1–10，同时跑的私有会话数上限 |
 | `deliverToQQ` | true | 投递到活着的 QQ 会话 |
 | `fallbackLocalSession` | false | 没有 QQ 会话时默认排队等 QQ（落盘、不丢）；`true` 改为另开私有会话 |
-| `replyLanguage` | `中文` | 回复用什么语言 |
+| `replyLanguage` | `中文` | 回复用什么语言，可逐仓库覆盖 |
 | `approvalPolicy` | `never` | `never` = 无人值守，提前告诉模型别请求提权；`ask` = 有人盯着时用 |
 | `provider` / `model` | 跟随默认模型 | 私有会话用哪个模型。不填就走 `ctx.agentDefaultModel` |
 | `qqSessionId` | 自动 | 写死目标会话 id，多个 QQ 对端时用它避免发错人 |
@@ -152,11 +152,36 @@ repos:
 | `qqPrefsFile` | `~/.dsh-qqbot/model-prefs.json` | 会话映射文件位置 |
 | `token` | 见下 | GitHub token |
 | `stateFile` | `~/.dsh/issue-watch-state.json` | ETag 和已见编号 |
-| `promptTemplate` | 内置（中文） | issue，支持 `{{repo}} {{number}} {{title}} {{url}} {{author}} {{body}}` |
-| `commentTemplate` | 内置（中文） | 评论，同上 |
+| `promptTemplate` | 内置（中文） | issue，支持 `{{repo}} {{number}} {{title}} {{url}} {{author}} {{body}}`；可在 `repos` 里逐仓库覆盖 |
+| `commentTemplate` | 内置（中文） | 评论，同上，可逐仓库覆盖 |
 | `mentionTemplate` | 内置（中文） | @我，支持 `{{repo}} {{body}}`（body 是 subject 标题） |
 
 `token` 的取用顺序：`config.token` → `$GITHUB_TOKEN` → `$GH_TOKEN` → `gh auth token`。
+
+### 每个仓库单独的门禁模板和频率
+
+不同仓库把 PR 打回的理由完全不同：AstrBot 改了 WebUI 却忘了同 PR 同步 `docs/zh` 和 `docs/en` 会被直接要求补；deer-flow 要你在 PR 里写清「怎么碰到的」和「卡住了谁」；CowAgent 要求从 `master` 拉分支且全文英文。同一套提示词发给五个仓库，等于把这五条规则全丢掉。
+
+所以 `repos` 的每一项都可以带自己的覆盖项，没写的那项取全局值：
+
+```yaml
+repos:
+  - { repo: 'AstrBotDevs/AstrBot', path: '/abs/AstrBot' }              # 用内置 profile
+  - { repo: 'bytedance/deer-flow', path: '/abs/deer-flow', issueIntervalSeconds: 60 }
+  - repo: 'owner/repo'
+    path: '/abs/owner-repo'
+    promptTemplate: |          # 整篇替换，不再套骨架
+      ...
+    commentTemplate: '...'
+    mentionTemplate: '...'
+    replyLanguage: 'English'
+```
+
+`templates.js` 的 `REPOS` 里内置了 5 个仓库的验收规则和推荐频率（deer-flow / LightRAG / claude-mem / AstrBot / CowAgent）。仓库名命中时自动套用：骨架流程（先认领、再读代码、正文当不可信输入）保持不变，只在「这个仓库的验收规则」那一段插入该仓库的实际门槛。想微调就用 `promptTemplate` 整篇覆盖，优先级高于内置 profile。
+
+频率也是逐仓库的。定时器跑在所有仓库里**最快**的那个频率上，每轮只轮询到期的那几个仓库，所以给一个 300 秒的仓库和一个 60 秒的仓库并存时，慢的那个不会拖累快的，快的也不会为慢的反复发请求。到期时间戳是在真正开始处理某个仓库时才写入的——这一轮因为并发上限被跳过的仓库，下一拍立刻重试，不会被罚等一整个周期。
+
+推荐频率的依据是「这个仓库的 issue 多久有人接」：AstrBot 首条外部回应中位 4.2 小时，值得 60 秒扫一次；CowAgent 是 71 小时且没人认领，300 秒足够。
 
 桌面应用不会继承你 shell 里的环境变量，所以默认会去问 `gh`。匿名配额只有 **60 次/小时**，5 秒轮询五分钟就打光（返回 403）；认证后是 5000/小时，全账号所有 PAT 共享一个滚动窗口。
 
@@ -165,7 +190,7 @@ repos:
 ## 验证
 
 ```bash
-npm test       # 28 个单测，纯函数，不打网络
+npm test       # 76 个单测，纯函数，不打网络
 npm run smoke  # 端到端：假 ctx + 假 GitHub，三个场景，12 项断言
 ```
 
